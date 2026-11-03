@@ -14,7 +14,7 @@ from app.models import (
     TelegramPendingAction, Transaction, User, Vehicle,
 )
 from app.logging_config import get_bot_logger
-from app.services.access_context import build_user_access_context, scope_to_principal_area
+from app.services.access_context import build_user_access_context
 from app.services.financial_tools import TOOLS, ToolError, execute_tool
 from app.services.llm_client import LLMConfig, LLMUnavailable, chat_completion, load_llm_config
 from app.services.telegram_ai import AIResponseFormatError, AIServiceDown, AIToolSelectionError, AIUnavailableError
@@ -130,6 +130,22 @@ def _complete(token: str, model, messages: list[dict], max_tokens: int = 500,
         raise AIUnavailableError(str(exc)) from exc
     logger.debug("deepinfra_response model=%s json_mode=%s content=%r", used_model, json_mode, content)
     return content
+
+
+def _requires_financial_tool(text: str) -> bool:
+    normalized = text.casefold()
+    if any(term in normalized for term in ("grave na sua memória", "grave na sua memoria", "memorize", "lembre que")):
+        return False
+    terms = (
+        "saldo", "quanto", "gastei", "gastar", "gasto", "despesa", "receita", "conta",
+        "cartão", "cartao", "fatura", "limite", "financiamento", "amortiz", "parcela",
+        "posso comprar", "posso sair", "sobrou", "livre", "registr", "paguei", "comprei",
+        "categoria", "credito", "crédito", "orcamento", "orçamento",
+        "veiculo", "veículo", "abastecimento", "carro", "recebimento recorrente",
+        "salario", "salário", "mensal", "todo mes", "todo mês", "todo dia",
+        "desativar", "alterar", "atualizar", "liberar orçamento", "liberar orcamento",
+    )
+    return any(term in normalized for term in terms)
 
 
 def _normalized_text(text: str) -> str:
@@ -932,7 +948,7 @@ def run_financial_agent(db: Session, user: User, text: str, reference_date: date
         db.commit()
         return reply
     token, model = _settings(db)
-    context = scope_to_principal_area(build_user_access_context(db, user))
+    context = build_user_access_context(db, user)
     areas = db.scalars(select(Person.name).where(Person.id.in_(context.allowed_person_ids))).all() if context.allowed_person_ids else []
     pending = _pending_context(db, user)
     memory_context = format_memory_context(relevant_memories(db, user.id, text))
