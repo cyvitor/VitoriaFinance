@@ -544,6 +544,28 @@ class Vehicle(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
+class FinancialGoal(Base):
+    __tablename__ = "financial_goals"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), index=True)
+    person_id: Mapped[int] = mapped_column(ForeignKey("people.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    goal_type: Mapped[str] = mapped_column(String(20))
+    title: Mapped[str] = mapped_column(String(180))
+    sentence: Mapped[str] = mapped_column(Text)
+    target_amount: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    saved_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    weekly_amount: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    days_per_week: Mapped[int | None] = mapped_column(nullable=True)
+    hour_label: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    start_date: Mapped[date] = mapped_column(Date)
+    end_date: Mapped[date] = mapped_column(Date)
+    weeks: Mapped[int] = mapped_column()
+    is_tight: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(20), default="active", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
 class FuelFillup(Base):
     __tablename__ = "fuel_fillups"
     __table_args__ = (UniqueConstraint("transaction_id"),)

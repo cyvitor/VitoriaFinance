@@ -24,6 +24,26 @@ def seed_test():
 def test_health(client): assert client.get("/health").json()["status"] == "ok"
 
 
+def test_web_smart_goals_can_be_created_and_tracked(client):
+    person_id = seed_test()
+    client.post("/login", data={"username": "vh", "password": "123456"})
+    deadline = date.today() + timedelta(days=84)
+    page = client.get("/goals")
+    assert page.status_code == 200 and "Converse com a Vitória" in page.text
+    saved = client.post("/goals", data={"title": "Fazer uma viagem", "target_amount": "2400",
+        "end_date": deadline.isoformat(), "person_id": str(person_id)}, follow_redirects=False)
+    assert saved.status_code == 303 and saved.headers["location"] == "/goals"
+    with SessionLocal() as db:
+        from app.models import FinancialGoal
+        goal = db.scalar(select(FinancialGoal))
+        assert goal and goal.weekly_amount == Decimal("200.00")
+        goal_id = goal.id
+    client.post(f"/goals/{goal_id}/progress", data={"amount": "500"}, follow_redirects=False)
+    with SessionLocal() as db:
+        from app.models import FinancialGoal
+        assert db.get(FinancialGoal, goal_id).saved_amount == Decimal("500.00")
+
+
 def test_month_defaults_to_current_open_period(client):
     seed_test()
     client.post("/login", data={"username": "vh", "password": "123456"})

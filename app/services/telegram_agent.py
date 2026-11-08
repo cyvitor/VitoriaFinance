@@ -33,6 +33,7 @@ WRITE_TOOLS = {
     "gerenciar_orcamento", "gerenciar_veiculo", "gerenciar_receita_recorrente",
     "gerenciar_financiamento", "gerenciar_conta", "gerenciar_cartao", "gerenciar_categoria",
     "gerenciar_conta_fixa",
+    "preparar_meta_smart",
 }
 
 
@@ -63,6 +64,7 @@ Ferramentas permitidas e argumentos:
 - gerenciar_veiculo: {"operation":"list|create|update|deactivate","name":texto opcional,"target":texto opcional,"year":inteiro opcional,"initial_odometer_km":numero opcional,"fuel_type":texto opcional}. Para alterar ou desativar, target identifica o veículo atual. Sempre confirme antes de gravar.
 - gerenciar_receita_recorrente: {"operation":"list|create|update|deactivate","description":texto opcional,"target":texto opcional,"amount":numero opcional,"account":texto opcional,"category":texto opcional,"area":texto opcional,"due_day":inteiro opcional,"new_description":texto opcional}. Para criar, informe descrição, valor, conta de destino e dia; a área é perguntada se houver mais de uma. Sempre confirme antes de gravar.
 - gerenciar_conta_fixa: {"operation":"list|create|update|deactivate","description":texto opcional,"target":texto opcional,"amount":numero opcional,"account":texto opcional,"category":texto opcional,"area":texto opcional,"due_day":inteiro opcional,"notes":texto opcional}. Para criar, informe nome, valor e vencimento; a área é perguntada se necessária. Para editar/desativar, use o nome cadastrado e confirme antes de gravar.
+- preparar_meta_smart: {"text":texto}. Use quando o usuário quiser planejar uma viagem ou compra com um valor e prazo, ou definir um hábito mensurável. Pergunte apenas o dado essencial que faltar; a ferramenta monta a meta e só salva depois de confirmação explícita.
 - preparar_receita: {"amount":numero opcional,"description":texto opcional,"transaction_date":"YYYY-MM-DD" opcional,"area":texto opcional,"account":texto opcional,"category":texto opcional,"payment_method":texto opcional}
 - preparar_correcao_lancamento: {"target_description":texto opcional,"target_amount":numero opcional,"target_transaction_date":"YYYY-MM-DD" opcional,"area":texto opcional,"new_description":texto opcional,"new_amount":numero opcional,"new_transaction_date":"YYYY-MM-DD" opcional,"new_category":texto opcional,"new_invoice_month":"YYYY-MM" opcional}
 - preparar_amortizacao_financiamento: {"financing":texto opcional,"new_outstanding_balance":numero opcional,"remaining_installments":inteiro opcional,"new_installment_amount":numero opcional,"amortized_amount":numero opcional,"strategy":"reduce_term|reduce_installment|reduce_both" opcional,"amortization_date":"YYYY-MM-DD" opcional,"notes":texto opcional}
@@ -143,6 +145,7 @@ def _requires_financial_tool(text: str) -> bool:
         "categoria", "credito", "crédito", "orcamento", "orçamento",
         "veiculo", "veículo", "abastecimento", "carro", "recebimento recorrente",
         "salario", "salário", "mensal", "todo mes", "todo mês", "todo dia",
+        "meta", "planejar", "planejamento", "objetivo financeiro",
         "desativar", "alterar", "atualizar", "liberar orçamento", "liberar orcamento",
     )
     return any(term in normalized for term in terms)
@@ -988,7 +991,7 @@ Converta datas relativas como hoje, ontem e anteontem para YYYY-MM-DD usando a d
 Em perguntas sobre dinheiro disponivel agora, use consultar_saldo_livre com payment_method cash.
 Em perguntas sobre fechar o mes, salarios futuros ou uma consulta generica sobre credito sem intencao concreta de compra, use consultar_saldo_livre com payment_method credit quando aplicavel. Para avaliar uma compra antes de realiza-la, prefira sempre simular_compra_cartao. Reaproveite valores mencionados nos turnos recentes.
 Para amortizacao incompleta, chame preparar_amortizacao_financiamento novamente com os novos dados fornecidos.
-Para cadastrar, consultar ou alterar orçamentos, veículos, receitas recorrentes, contas fixas, contratos, contas, cartões e categorias, use as ferramentas gerenciar_* ou consultar_*; nunca responda apenas com orientação quando pedirem uma ação no sistema. Se uma ferramenta retornar dados ausentes, pergunte somente esses campos e chame a mesma ferramenta novamente. Apresente um resumo e solicite confirmação antes de qualquer gravação. A resposta afirmativa confirmará a ação pendente; uma negativa cancela. Use os nomes exatos das áreas, contas, categorias e veículos retornados pelas consultas. Todas as áreas permitidas do usuário estão disponíveis: informe a área citada e nunca acesse áreas sem permissão.
+Para cadastrar, consultar ou alterar orçamentos, veículos, receitas recorrentes, contas fixas, contratos, contas, cartões e categorias, use as ferramentas gerenciar_* ou consultar_*; nunca responda apenas com orientação quando pedirem uma ação no sistema. Para criar um plano SMART de compra ou viagem, use preparar_meta_smart com o texto original do usuário; preserve os valores, apresente o ritmo semanal e peça confirmação antes de guardar. Pergunte apenas o dado essencial que faltar. A meta pertence à área principal com escrita do usuário e não registra nem reserva dinheiro automaticamente. Se uma ferramenta retornar dados ausentes, pergunte somente esses campos e chame a mesma ferramenta novamente. Apresente um resumo e solicite confirmação antes de qualquer gravação. A resposta afirmativa confirmará a ação pendente; uma negativa cancela. Use os nomes exatos das áreas, contas, categorias e veículos retornados pelas consultas. Todas as áreas permitidas do usuário estão disponíveis: informe a área citada e nunca acesse áreas sem permissão.
 Quando o usuario disser que pagou uma conta fixa cadastrada (luz, agua, internet, aluguel, condominio, escola, telefone, plano de saude, financiamento...), use preparar_pagamento_conta_fixa, nunca preparar_despesa. Informe bill com o nome da conta, area se ele citar a pessoa ("claro da nana" -> bill Claro, area Nana), amount somente se ele disse o valor, paid_date convertendo datas relativas e competence somente se ele indicar o mes ("e do mes atual" -> "atual"). Se a ferramenta disser que ha mais de uma conta, chame-a de novo com a area escolhida. A confirmacao usa confirmar_acao_pendente.
 Para perguntas sobre contas fixas pendentes ou a pagar, use listar_contas_fixas_pendentes. Para "a luz vence dia 10", use definir_vencimento_conta_fixa.
 Se precisar consultar dados, use uma ferramenta. Se for apenas conversa sem necessidade de dados, responda diretamente.

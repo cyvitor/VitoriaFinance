@@ -19,7 +19,7 @@ from app.database import get_db
 from app.database import SessionLocal
 from app.dependencies import allowed_person_ids, can_write_all_areas, current_user, current_workspace_id, writable_person_ids
 from app.models import (
-    Account, AccountRole, AccountType, AreaAccessLevel, Card, CardBillingPeriod, Category, Person, PersonType, SystemAccount, SystemSetting,
+    Account, AccountRole, AccountType, AreaAccessLevel, Card, CardBillingPeriod, Category, FinancialGoal, Person, PersonType, SystemAccount, SystemSetting,
     Transaction, TransactionStatus, TransactionType, User, UserPersonAccess, WorkspaceMember, TelegramLink,
     RecurrenceRule, RecurrenceOccurrence, AccountingPeriod, Financing, FinancingAmortization, MonthlyBudget,
     MonthlyBudgetOccurrence,
@@ -1051,6 +1051,75 @@ def fixed_expense_delete(rule_id: int, request: Request, db: Session = Depends(g
     db.commit()
     flash(request, "Despesa fixa excluída dos meses futuros. Pagamentos confirmados foram preservados.")
     return redirect("/fixed-expenses")
+
+
+@router.get("/goals", response_class=HTMLResponse)
+def financial_goals(request: Request, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    wid = current_workspace_id(request, user, db)
+    active_area = active_area_id(request, user, wid, db)
+    query = select(FinancialGoal).where(FinancialGoal.workspace_id == wid, FinancialGoal.user_id == user.id)
+    if active_area:
+        query = query.where(FinancialGoal.person_id == active_area)
+    items = db.scalars(query.order_by(FinancialGoal.status, FinancialGoal.end_date)).all()
+    return render(request, "financial_goals.html", user=user, items=items,
+        people=visible_people(user, wid, db), selected_area=active_area)
+
+
+@router.post("/goals")
+def create_financial_goal(request: Request, title: str = Form(""), target_amount: Decimal = Form(),
+        end_date: str = Form(""), person_id: int = Form(), db: Session = Depends(get_db),
+        user: User = Depends(current_user)):
+    wid = current_workspace_id(request, user, db)
+    ensure_area_access(person_id, user, wid, db)
+    try:
+        deadline = date.fromisoformat(end_date)
+    except ValueError:
+        flash(request, "Informe uma data final válida.", "danger")
+        return redirect("/goals")
+    start = date.today()
+    if not title.strip() or target_amount <= 0 or deadline <= start:
+        flash(request, "Informe um objetivo, valor positivo e prazo futuro.", "danger")
+        return redirect("/goals")
+    weeks = max(1, ((deadline-start).days + 6)//7)
+    weekly = (target_amount / weeks).quantize(Decimal("0.01"))
+    sentence = f"Quero {title.strip()} de {money(target_amount)} até {deadline.strftime('%d/%m/%Y')}, separando {money(weekly)} por semana."
+    totals = dict(db.execute(select(Transaction.transaction_type, func.coalesce(func.sum(Transaction.amount), 0)).where(
+        Transaction.workspace_id == wid, Transaction.person_id == person_id,
+        Transaction.status == TransactionStatus.paid,
+        Transaction.transaction_date >= start - timedelta(days=183),
+        Transaction.transaction_type.in_([TransactionType.income, TransactionType.expense]),
+    ).group_by(Transaction.transaction_type)).all())
+    average_monthly_surplus = max(Decimal(0), Decimal(totals.get(TransactionType.income, 0))-
+        Decimal(totals.get(TransactionType.expense, 0))) / Decimal(6)
+    is_tight = weekly > average_monthly_surplus / Decimal("4.33")
+    db.add(FinancialGoal(workspace_id=wid, person_id=person_id, user_id=user.id, goal_type="purchase",
+        title=title.strip(), sentence=sentence, target_amount=target_amount, weekly_amount=weekly,
+        start_date=start, end_date=deadline, weeks=weeks, is_tight=is_tight, status="active"))
+    db.commit()
+    flash(request, "Plano salvo. Converse com a Vitória antes de decidir se a compra cabe no momento." +
+        (" O ritmo semanal supera a sobra histórica média; considere estender o prazo." if is_tight else ""),
+        "warning" if is_tight else "success")
+    return redirect("/goals")
+
+
+@router.post("/goals/{goal_id}/progress")
+def update_financial_goal_progress(goal_id: int, request: Request, amount: Decimal = Form(),
+        db: Session = Depends(get_db), user: User = Depends(current_user)):
+    wid = current_workspace_id(request, user, db)
+    item = db.scalar(select(FinancialGoal).where(FinancialGoal.id == goal_id,
+        FinancialGoal.user_id == user.id, FinancialGoal.workspace_id == wid))
+    if not item:
+        raise HTTPException(404)
+    ensure_area_access(item.person_id, user, wid, db)
+    if amount <= 0:
+        flash(request, "Informe um valor maior que zero.", "danger")
+        return redirect("/goals")
+    item.saved_amount = min(Decimal(item.target_amount or 0), Decimal(item.saved_amount or 0)+amount)
+    if item.saved_amount >= Decimal(item.target_amount or 0):
+        item.status = "completed"
+    db.commit()
+    flash(request, "Progresso da meta atualizado.")
+    return redirect("/goals")
 
 
 @router.get("/budgets", response_class=HTMLResponse)
