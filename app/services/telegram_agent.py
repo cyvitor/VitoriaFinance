@@ -134,23 +134,6 @@ def _complete(token: str, model, messages: list[dict], max_tokens: int = 500,
     return content
 
 
-def _requires_financial_tool(text: str) -> bool:
-    normalized = text.casefold()
-    if any(term in normalized for term in ("grave na sua memória", "grave na sua memoria", "memorize", "lembre que")):
-        return False
-    terms = (
-        "saldo", "quanto", "gastei", "gastar", "gasto", "despesa", "receita", "conta",
-        "cartão", "cartao", "fatura", "limite", "financiamento", "amortiz", "parcela",
-        "posso comprar", "posso sair", "sobrou", "livre", "registr", "paguei", "comprei",
-        "categoria", "credito", "crédito", "orcamento", "orçamento",
-        "veiculo", "veículo", "abastecimento", "carro", "recebimento recorrente",
-        "salario", "salário", "mensal", "todo mes", "todo mês", "todo dia",
-        "meta", "planejar", "planejamento", "objetivo financeiro",
-        "desativar", "alterar", "atualizar", "liberar orçamento", "liberar orcamento",
-    )
-    return any(term in normalized for term in terms)
-
-
 def _normalized_text(text: str) -> str:
     return "".join(
         char for char in unicodedata.normalize("NFKD", text.casefold())
