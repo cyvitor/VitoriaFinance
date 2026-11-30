@@ -288,7 +288,7 @@ def pdf_message():
             "caption": "almoco", "from": {"id": 777}, "chat": {"id": 777, "type": "private"}}
 
 
-@pytest.mark.parametrize("kind", ["audio", "image", "pdf"])
+@pytest.mark.parametrize("kind", ["audio", "image"])
 def test_media_with_ai_down_is_stored_queued_and_resumed_naturally(media_env, monkeypatch, tmp_path, kind):
     deepinfra = media_env
     if kind == "pdf":

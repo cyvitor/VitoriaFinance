@@ -357,7 +357,8 @@ def test_mobile_analysis_and_assistant_history(client, monkeypatch):
     assert older["memory_start_id"] == first["memory_start_id"]  # o marcador "memoria comeca aqui" nao muda ao paginar
     everything = client.get(f"/api/v1/assistant/history?before_id={older['items'][0]['id']}&limit=100", headers=auth(token)).json()
     assert everything["has_more"] is False and everything["items"][-1]["content"] == "mensagem 34"
-    assert len(everything["items"]) == 35  # mensagens 0 a 34, as unicas que sobraram
+    # mensagens 0 a 34 e o "Oi Vitoria", gravado antes da IA mesmo com o agente simulado
+    assert len(everything["items"]) == 36 and everything["items"][0]["content"] == "Oi Vitoria"
     assert client.get("/api/v1/assistant/history?limit=0", headers=auth(token)).status_code == 422
 
 

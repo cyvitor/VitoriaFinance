@@ -16,7 +16,7 @@ from typing import Callable
 from zoneinfo import ZoneInfo
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.models import AIPendingRequest, TelegramConversationMessage, Transaction, User
@@ -186,10 +186,13 @@ Deliver = Callable[[User, str, object], None]
 
 
 def process_pending(session_factory, deliver: Deliver, turn=None, now: datetime | None = None,
-                    force: bool = False) -> int:
+                    force: bool = False, user_id: int | None = None, channels: set[str] | None = None) -> int:
     """Processa a fila quando a DeepInfra voltar. ``deliver(user, channel, reply)`` envia no canal.
 
     ``turn(db, user, request, row, note)`` roda o agente; por padrao usa o mesmo caminho do Telegram.
+    ``user_id``/``channels`` restringem a fila (a API do app retoma so as mensagens do app de quem esta
+    com o chat aberto). Cada pedido e reservado com UPDATE ... WHERE status='pending': o worker do Telegram
+    e a API podem rodar ao mesmo tempo sem processar a mesma mensagem duas vezes.
     Retorna quantas mensagens foram respondidas.
     """
     from app.services.chat_media import MediaServiceDown
@@ -205,8 +208,12 @@ def process_pending(session_factory, deliver: Deliver, turn=None, now: datetime 
                 AIPendingRequest.processed_at < now - STALE_PROCESSING)).all():
             stale.status = "pending"  # worker caiu no meio; a confirmacao das gravacoes evita duplicar
         db.commit()
-        ids = db.scalars(select(AIPendingRequest.id).where(AIPendingRequest.status == "pending")
-                         .order_by(AIPendingRequest.id.asc())).all()
+        query = select(AIPendingRequest.id).where(AIPendingRequest.status == "pending")
+        if user_id is not None:
+            query = query.where(AIPendingRequest.user_id == user_id)
+        if channels:
+            query = query.where(AIPendingRequest.channel.in_(sorted(channels)))
+        ids = db.scalars(query.order_by(AIPendingRequest.id.asc())).all()
         if not ids:
             return 0
         if not probe(db):
@@ -220,6 +227,17 @@ def process_pending(session_factory, deliver: Deliver, turn=None, now: datetime 
             request = db.get(AIPendingRequest, request_id)
             if request is None or request.status != "pending":
                 continue
+            if db.scalar(select(AIPendingRequest.id).where(  # ordem por usuario: um pedido anterior vem antes
+                    AIPendingRequest.user_id == request.user_id, AIPendingRequest.id < request_id,
+                    AIPendingRequest.status.in_(["pending", "processing"])).limit(1)) is not None:
+                continue
+            claimed = db.execute(update(AIPendingRequest).where(
+                AIPendingRequest.id == request_id, AIPendingRequest.status == "pending",
+            ).values(status="processing", attempts=AIPendingRequest.attempts + 1, processed_at=now)).rowcount
+            db.commit()
+            if not claimed:
+                continue  # outro processo pegou este pedido
+            db.refresh(request)
             user = db.get(User, request.user_id)
             row = db.get(TelegramConversationMessage, request.message_id)
             if user is None or row is None or not user.is_active:
@@ -238,10 +256,6 @@ def process_pending(session_factory, deliver: Deliver, turn=None, now: datetime 
                                                    channel=request.channel))
                 db.commit()
             else:
-                request.status = "processing"
-                request.attempts += 1
-                request.processed_at = now
-                db.commit()
                 try:
                     reply = turn(db, user, request, row, resume_note(db, user, request, first))
                 except (AIServiceDown, MediaServiceDown) as exc:

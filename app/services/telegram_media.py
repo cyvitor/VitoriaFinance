@@ -316,8 +316,9 @@ def resume_media(db: Session, user: User, request, row: TelegramConversationMess
     caption = request.caption or ""
     when = request.reference_date
     if request.kind == "audio":
-        try:
-            transcript = transcribe_audio(db, data, request.media_name or "audio", request.media_mime)
+        try:  # o app pode ja ter transcrito antes de a IA do agente cair
+            transcript = media.transcript if media is not None and media.transcript else \
+                transcribe_audio(db, data, request.media_name or "audio", request.media_mime)
         except MediaServiceDown:
             raise
         except MediaNotConfigured:
@@ -337,7 +338,8 @@ def resume_media(db: Session, user: User, request, row: TelegramConversationMess
         return BotReply(f"{echo}\n\n{reply_text}", keyboard)
     # Nesta versao so ha comprovante por imagem (PDF ainda nao e lido aqui).
     try:
-        extracted = describe_receipt(db, data, request.media_mime)
+        extracted = media.transcript.removeprefix(IMAGE_TRANSCRIPT_PREFIX) if media is not None and media.transcript \
+            else describe_receipt(db, data, request.media_mime)
     except MediaServiceDown:
         raise
     except MediaNotConfigured:

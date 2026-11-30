@@ -131,6 +131,9 @@ def agent_turn(db: Session, user: User, text: str, message_date, stored_user_con
     extra = {"stored_user_content": stored_user_content} if stored_user_content is not None else {}
     if resume_note is not None:
         extra["resume_note"] = resume_note
+    channel = user_message.channel or "telegram"
+    if channel != "telegram":
+        extra["channel"] = channel  # retomada de mensagem do app: a resposta fica no mesmo canal
     try:
         reply = run_financial_agent(db, user, text, reference_date=message_date, user_message=user_message, **extra)
     except AIServiceDown as exc:
@@ -138,7 +141,7 @@ def agent_turn(db: Session, user: User, text: str, message_date, stored_user_con
         if resume_note is not None:
             raise
         ai_queue.mark_down()
-        return ai_queue.queue_message(db, user, user_message, text, "telegram", message_date, exc)
+        return ai_queue.queue_message(db, user, user_message, text, channel, message_date, exc)
     except Exception:
         db.rollback()
         if resume_note is None and user_message.status == "processing":
