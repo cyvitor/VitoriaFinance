@@ -58,12 +58,13 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("CHAT_MEDIA_STORAGE_DIR", str(tmp_path))
     state = {"agent_calls": [], "keyboard": None, "reply": "Voc\u00ea gastou R$ 120,50 no mercado. *Quer ver os detalhes?*"}
 
-    def fake_agent(db, user, text, reference_date=None, stored_user_content=None, **kwargs):
+    def fake_agent(db, user, text, reference_date=None, stored_user_content=None, user_message=None, **kwargs):
         state["agent_calls"].append(text)
-        db.add_all([
-            TelegramConversationMessage(user_id=user.id, role="user", content=stored_user_content or text, channel="telegram"),
-            TelegramConversationMessage(user_id=user.id, role="assistant", content=state["reply"], channel="telegram"),
-        ])
+        if user_message is None:
+            user_message = TelegramConversationMessage(user_id=user.id, role="user", channel="telegram")
+            db.add(user_message)
+        user_message.content, user_message.status = stored_user_content or text, "done"
+        db.add(TelegramConversationMessage(user_id=user.id, role="assistant", content=state["reply"], channel="telegram"))
         db.commit()
         if state["keyboard"]:
             db.info["bot_keyboard"] = state["keyboard"]

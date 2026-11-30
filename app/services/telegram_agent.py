@@ -14,7 +14,7 @@ from app.logging_config import get_bot_logger
 from app.services.access_context import build_user_access_context, scope_to_principal_area
 from app.services.financial_tools import TOOLS, ToolError, execute_tool
 from app.services.llm_client import LLMConfig, LLMUnavailable, chat_completion, load_llm_config
-from app.services.telegram_ai import AIResponseFormatError, AIToolSelectionError, AIUnavailableError
+from app.services.telegram_ai import AIResponseFormatError, AIServiceDown, AIToolSelectionError, AIUnavailableError
 from app.services.telegram_expenses import get_active_draft
 from app.services.user_memory import format_memory_context, relevant_memories, store_candidates
 
@@ -122,6 +122,8 @@ def _complete(token: str, model, messages: list[dict], max_tokens: int = 500,
         content, used_model = chat_completion(config, messages, max_tokens, json_mode,
                                               purpose="json" if json_mode else "text")
     except LLMUnavailable as exc:
+        if exc.transient:
+            raise AIServiceDown(str(exc)) from exc
         raise AIUnavailableError(str(exc)) from exc
     logger.debug("deepinfra_response model=%s json_mode=%s content=%r", used_model, json_mode, content)
     return content
@@ -1096,19 +1098,25 @@ def _user_message(user: User, text: str, channel: str, existing: TelegramConvers
     content = (stored or text)[:4000]
     if existing is not None:
         existing.content = content
+        existing.status = "done"  # gravada antes da IA (processing/pending_ai); agora entra no historico
         return existing
     return TelegramConversationMessage(user_id=user.id, role="user", content=content, channel=channel)
 
 
+RESUME_LOCAL_PREFIX = "Voltei, j\u00e1 estou funcionando de novo! "
+
+
 def run_financial_agent(db: Session, user: User, text: str, reference_date: date | None = None, channel: str = "telegram",
                         user_message: TelegramConversationMessage | None = None,
-                        stored_user_content: str | None = None) -> str:
+                        stored_user_content: str | None = None, resume_note: str | None = None) -> str:
     """``user_message``/``stored_user_content`` let the app keep one chat row for an audio message:
     the model receives ``text`` (internal prompt) while the history stores ``stored_user_content``."""
     reference_date = reference_date or date.today()
     db.info["bot_write_flow"] = False  # vira True so quando o turno prepara/confirma uma escrita
     from app.services import fuel_followup
     fuel_reply = fuel_followup.local_text_reply(db, user, text)
+    if fuel_reply and resume_note:
+        fuel_reply = RESUME_LOCAL_PREFIX + fuel_reply
     if fuel_reply:
         db.info["bot_write_flow"] = True
         db.add_all([_user_message(user, text, channel, user_message, stored_user_content),
@@ -1121,6 +1129,8 @@ def run_financial_agent(db: Session, user: User, text: str, reference_date: date
              or statement_balance.local_reply(db, user, text, reference_date))
     if local:
         reply, keyboard = local
+        if resume_note:
+            reply = RESUME_LOCAL_PREFIX + reply
         db.info["bot_write_flow"] = True
         db.info["bot_keyboard"] = keyboard
         db.add_all([_user_message(user, text, channel, user_message, stored_user_content),
@@ -1172,6 +1182,8 @@ Retorne SOMENTE JSON valido em um destes formatos:
 {{"action":"respond","reply":"resposta curta"}}
 {TOOL_GUIDE}
 """
+    if resume_note:
+        system += "\n" + resume_note
     history = _conversation_history(db, user.id)
     has_expense_draft = get_active_draft(db, user.id) is not None
     pending_action = db.scalar(select(TelegramPendingAction).where(
