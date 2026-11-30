@@ -188,6 +188,12 @@ class AIPendingRequest(Base):
         ForeignKey("telegram_conversation_messages.id", ondelete="CASCADE"), unique=True)
     channel: Mapped[str] = mapped_column(String(20), default="telegram")
     prompt: Mapped[str] = mapped_column(Text)  # texto entregue ao agente (pode diferir do que o chat mostra)
+    # text | audio | image | pdf. Midia: copia local (storage_key do ChatMedia) para reprocessar na retomada.
+    kind: Mapped[str] = mapped_column(String(10), default="text", server_default="text")
+    media_key: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    media_mime: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    media_name: Mapped[str | None] = mapped_column(String(180), nullable=True)
+    caption: Mapped[str | None] = mapped_column(String(500), nullable=True)
     reference_date: Mapped[date] = mapped_column(Date)
     # pending -> processing -> done | expired | failed
     status: Mapped[str] = mapped_column(String(12), default="pending", server_default="pending", index=True)
