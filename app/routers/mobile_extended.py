@@ -27,7 +27,10 @@ from app.services.chat_history import model_window
 from app.services.card_billing import card_invoice_is_closed, card_purchase_competence
 from app.services.monthly_projection import monthly_budget_positions
 from app.services.accounting_periods import current_open_month
-from app.services.chat_media import (IMAGE_TRANSCRIPT_PREFIX, MAX_MEDIA_BYTES, MediaProcessingError, describe_receipt,
+from app.services import ai_queue
+from app.services.telegram_ai import AIServiceDown
+from app.services.chat_media import (IMAGE_TRANSCRIPT_PREFIX, MAX_MEDIA_BYTES, MediaProcessingError, MediaServiceDown,
+                                     describe_receipt,
     read_bytes as read_private_media, store_bytes, synthesize_speech, transcribe_audio)
 from app.services.recurrence_payments import (
     RecurrenceAlreadyResolved, apply_recurrence_confirmation, find_occurrence, remaining_amount,
@@ -64,6 +67,8 @@ class RecurrencePayment(BaseModel):
 
 class ChatMessage(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
+    # Chave de idempotencia gerada pelo app por mensagem: reenviar (timeout, rede) nunca duplica nem repete acao.
+    client_id: str | None = Field(default=None, max_length=64)
 
 
 class GoalPayload(BaseModel):
@@ -1113,7 +1118,7 @@ HISTORY_CHANNELS = ["telegram", "app"]
 
 
 @router.get("/assistant/history")
-def assistant_history(before_id: int | None = Query(default=None, ge=1),
+def assistant_history(background: BackgroundTasks, before_id: int | None = Query(default=None, ge=1),
                       limit: int | None = Query(default=None, ge=1, le=HISTORY_PAGE_MAX),
                       context=Depends(_mobile_context)):
     """Without parameters: the same window the model sees (last N done messages within the char budget,
@@ -1121,6 +1126,8 @@ def assistant_history(before_id: int | None = Query(default=None, ge=1),
     ``memory_start_id`` is the oldest message the model still remembers."""
     user, _, db = context
     _expire_stale_audio(db, user)
+    if ai_queue.has_pending(db, user.id):
+        background.add_task(_resume_app_queue, db.get_bind(), user.id)
     window = model_window(db, user.id)
     memory_start_id = window[0].id if window else None
     base = select(TelegramConversationMessage).where(
@@ -1158,7 +1165,8 @@ def assistant_history(before_id: int | None = Query(default=None, ge=1),
     return {"items": [{"id": item.id, "role": item.role, "status": item.status, "client_key": item.client_key,
         "channel": item.channel, "content": shown(item), "created_at": item.created_at.isoformat(),
         "media": media_by_message.get(item.id, [])} for item in rows],
-        "has_more": has_more, "memory_start_id": memory_start_id}
+        "has_more": has_more, "memory_start_id": memory_start_id,
+        "ai_pending": ai_queue.has_pending(db, user.id)}
 
 
 @router.post("/assistant/media/{media_id}/played")
@@ -1269,6 +1277,9 @@ def _run_media_job(bind, user_id: int, message_id: int) -> None:
             media = db.scalar(select(ChatMedia).where(ChatMedia.message_id == message.id, ChatMedia.kind.in_(MEDIA_KINDS)))
             if not media:
                 raise MediaProcessingError("Anexo n\u00e3o encontrado")
+            if ai_queue.is_down() or ai_queue.has_pending(db, user.id):
+                _queue_app_media(db, user, message, media)  # sem esperar timeout: guarda e avisa
+                return
             if media.kind == "audio_user":
                 if not media.transcript:
                     media.transcript = transcribe_audio(db, read_private_media(media.storage_key), media.filename, media.mime_type)
@@ -1292,6 +1303,20 @@ def _run_media_job(bind, user_id: int, message_id: int) -> None:
                 _add_generated_audio(db, user, _latest_assistant_message(db, user, message.id))
             message.status = "done"
             db.commit()
+        except (MediaServiceDown, AIServiceDown) as exc:
+            # DeepInfra fora na transcricao, na leitura ou no agente: a midia ja esta guardada; vai para a fila.
+            db.rollback()
+            ai_queue.mark_down()
+            try:
+                row = db.get(TelegramConversationMessage, message_id)
+                media = db.scalar(select(ChatMedia).where(ChatMedia.message_id == message_id,
+                                                          ChatMedia.kind.in_(MEDIA_KINDS)))
+                user = db.get(User, user_id)
+                if row is not None and media is not None and user is not None and row.status == "pending":
+                    _queue_app_media(db, user, row, media, exc)
+            except Exception:
+                db.rollback()
+                logger.exception("media_job_queue_failed user_id=%s message_id=%s", user_id, message_id)
         except Exception:
             logger.exception("media_job_failed user_id=%s message_id=%s", user_id, message_id)
             db.rollback()
@@ -1305,6 +1330,22 @@ def _run_media_job(bind, user_id: int, message_id: int) -> None:
                 db.rollback()
         finally:
             db.close()
+
+
+def _queue_app_media(db: Session, user: User, message: TelegramConversationMessage, media: ChatMedia,
+                     error: Exception | None = None) -> str:
+    kind = "audio" if media.kind == "audio_user" else "image"
+    return ai_queue.queue_message(db, user, message, "", "app", date.today(), error, kind=kind,
+                                  media_key=media.storage_key, media_mime=media.mime_type, media_name=media.filename)
+
+
+def _resume_app_queue(bind, user_id: int) -> None:
+    """Chat do app aberto com mensagens na fila: tenta retomar (o worker do Telegram tambem retoma)."""
+    try:
+        ai_queue.process_pending(sessionmaker(bind=bind, autoflush=False, expire_on_commit=False),
+                                 lambda *args: None, user_id=user_id, channels={"app"})
+    except Exception:
+        logger.exception("app_queue_resume_failed user_id=%s", user_id)
 
 
 def _accept_media_upload(background: BackgroundTasks, db: Session, user: User, kind: str, allowed_prefix: str,
@@ -1375,18 +1416,71 @@ def assistant_media_retry(message_id: int, background: BackgroundTasks, context=
     return _media_job_json(message)
 
 
+def _text_turn_json(db: Session, user: User, message: TelegramConversationMessage, reply: str | None = None,
+                    duplicate: bool = False) -> dict:
+    if reply is None and message.status in ("done", "pending_ai"):
+        answer = db.scalar(select(TelegramConversationMessage).where(
+            TelegramConversationMessage.user_id == user.id, TelegramConversationMessage.channel == "app",
+            TelegramConversationMessage.role == "assistant", TelegramConversationMessage.id > message.id,
+        ).order_by(TelegramConversationMessage.id.asc()))
+        reply = answer.content if answer else None
+    return {"reply": reply, "status": message.status, "message_id": message.id,
+            "client_key": message.client_key, "duplicate": duplicate}
+
+
 @router.post("/assistant/messages")
-def assistant_message(payload: ChatMessage, context=Depends(_mobile_context)):
+def assistant_message(payload: ChatMessage, idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+                      context=Depends(_mobile_context)):
+    """A mensagem do usuario e gravada (commit proprio) antes da IA, com a chave ``client_id`` do app.
+
+    DeepInfra fora: responde 200 com ``status=pending_ai`` e o aviso natural; a fila responde quando ela voltar.
+    Reenvio com a mesma chave devolve o estado atual, sem processar de novo.
+    """
     user, _, db = context
     from app.services.telegram_agent import run_financial_agent
-    before_id = db.scalar(select(TelegramConversationMessage.id).where(
-        TelegramConversationMessage.user_id == user.id).order_by(TelegramConversationMessage.id.desc())) or 0
+    text = payload.message.strip()
+    key = (payload.client_id or idempotency_key or "").strip() or None
+    if key and len(key) > 64:
+        raise HTTPException(422, "client_id muito longo")
+    if key:
+        existing = db.scalar(select(TelegramConversationMessage).where(
+            TelegramConversationMessage.user_id == user.id, TelegramConversationMessage.client_key == key))
+        if existing:
+            return _text_turn_json(db, user, existing, duplicate=True)
+    message = TelegramConversationMessage(user_id=user.id, role="user", channel="app", status="processing",
+                                          content=text[:4000], client_key=key)
+    db.add(message)
     try:
-        reply = run_financial_agent(db, user, payload.message.strip(), channel="app")
+        db.commit()
+    except IntegrityError:  # mesma chave ao mesmo tempo: a primeira requisicao e a dona da mensagem
+        db.rollback()
+        existing = db.scalar(select(TelegramConversationMessage).where(
+            TelegramConversationMessage.user_id == user.id, TelegramConversationMessage.client_key == key))
+        if existing:
+            return _text_turn_json(db, user, existing, duplicate=True)
+        raise
+    if ai_queue.is_down() or ai_queue.has_pending(db, user.id):
+        reply = ai_queue.queue_message(db, user, message, text, "app", date.today())
+        return _text_turn_json(db, user, message, reply)
+    try:
+        with _user_job_lock(user.id):
+            reply = run_financial_agent(db, user, text, channel="app", user_message=message)
+    except AIServiceDown as exc:
+        db.rollback()
+        ai_queue.mark_down()
+        reply = ai_queue.queue_message(db, user, message, text, "app", date.today(), exc)
+        return _text_turn_json(db, user, message, reply)
     except Exception as exc:
         db.rollback()
-        raise HTTPException(503, "A Vitoria IA está temporariamente indisponível") from exc
-    return {"reply": reply}
+        message = db.get(TelegramConversationMessage, message.id)
+        if message is not None and message.status == "processing":
+            message.status = "error"
+            db.commit()
+        raise HTTPException(503, "A Vitoria IA est\u00e1 temporariamente indispon\u00edvel") from exc
+    if message.status == "processing":
+        message.status = "done"
+        db.commit()
+    return _text_turn_json(db, user, message, reply)
 
 
 @router.get("/profile/memories")
