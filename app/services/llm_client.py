@@ -26,6 +26,12 @@ DEFAULT_RETRY_ATTEMPTS = 3
 DEFAULT_RETRY_BASE_DELAY_MS = 1000
 DEFAULT_RETRY_MAX_DELAY_MS = 8000
 DEFAULT_REQUEST_TIMEOUT_MS = 20000
+# Conexao: se a DeepInfra nao aceita a conexao em poucos segundos, a rede/servico esta fora; nao adianta
+# esperar o timeout de leitura inteiro. Uma falha de conexao derruba todos os modelos (mesmo host).
+CONNECT_TIMEOUT_S = 5.0
+MAX_CONNECT_FAILURES = 2
+# Teto de tempo total de uma chamada (todas as tentativas e modelos), abaixo do proxy do nginx (120s).
+TOTAL_BUDGET_S = 45.0
 
 LLM_SETTING_KEYS = (
     "deepinfra_api_key", "deepinfra_model", "deepinfra_fallback_models",
@@ -38,7 +44,20 @@ logger = logging.getLogger("vitoria.bot.llm")
 
 
 class LLMUnavailable(RuntimeError):
-    """Todos os modelos e tentativas falharam."""
+    """Todos os modelos e tentativas falharam.
+
+    ``transient`` indica queda do servico (timeout, conexao, 429/5xx): a mensagem do usuario pode ficar
+    na fila e ser processada quando a DeepInfra voltar. Falhas de configuracao (401/404) nao sao transitorias.
+    """
+
+    def __init__(self, message: str, transient: bool = False):
+        super().__init__(message)
+        self.transient = transient
+
+
+def request_timeout(config: "LLMConfig") -> httpx.Timeout:
+    read = config.timeout_ms / 1000
+    return httpx.Timeout(read, connect=min(CONNECT_TIMEOUT_S, read))
 
 
 @dataclass(frozen=True)
@@ -134,7 +153,12 @@ def chat_completion(config: LLMConfig, messages: list[dict], max_tokens: int = 5
                     json_mode: bool = False, purpose: str = "chat") -> tuple[str, str]:
     """Executa a chamada percorrendo modelos e tentativas. Retorna (conteudo, modelo)."""
     last_error: Exception | None = None
+    transient = False
+    connect_failures = 0
+    deadline = time.monotonic() + TOTAL_BUDGET_S
     for model in config.models:
+        if connect_failures >= MAX_CONNECT_FAILURES or time.monotonic() >= deadline:
+            break
         payload = {"model": model, "messages": messages, "temperature": 0, "max_tokens": max_tokens}
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
@@ -146,7 +170,7 @@ def chat_completion(config: LLMConfig, messages: list[dict], max_tokens: int = 5
                     DEEPINFRA_CHAT_URL,
                     headers={"Authorization": f"Bearer {config.token}", "Content-Type": "application/json"},
                     json=payload,
-                    timeout=config.timeout_ms / 1000,
+                    timeout=request_timeout(config),
                 )
                 response.raise_for_status()
                 content = response.json()["choices"][0]["message"]["content"]
@@ -160,6 +184,7 @@ def chat_completion(config: LLMConfig, messages: list[dict], max_tokens: int = 5
                 last_error = exc
                 status = exc.response.status_code
                 retryable = status in RETRYABLE_STATUS
+                transient = transient or retryable
                 logger.warning("llm_call_failed purpose=%s model=%s status=%s attempt=%s/%s retryable=%s body=%r",
                                purpose, model, status, attempt, config.attempts, retryable,
                                exc.response.text[:200])
@@ -168,15 +193,22 @@ def chat_completion(config: LLMConfig, messages: list[dict], max_tokens: int = 5
                     break
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_error = exc
+                transient = True
                 logger.warning("llm_call_failed purpose=%s model=%s status=%s attempt=%s/%s retryable=True",
                                purpose, model, type(exc).__name__, attempt, config.attempts)
+                if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                    connect_failures += 1
+                    if connect_failures >= MAX_CONNECT_FAILURES:
+                        break  # sem conexao com a DeepInfra: responde "sem IA" rapido em vez de insistir
             except (KeyError, IndexError, TypeError, ValueError) as exc:
                 last_error = exc
                 logger.warning("llm_call_failed purpose=%s model=%s status=invalid_payload attempt=%s/%s error=%s",
                                purpose, model, attempt, config.attempts, exc)
                 break
+            if time.monotonic() >= deadline:
+                break
             if attempt < config.attempts:
                 _sleep(backoff_delay(config, attempt, _retry_after_seconds(response)))
         logger.warning("llm_model_exhausted purpose=%s model=%s", purpose, model)
     logger.error("llm_all_models_failed purpose=%s models=%s error=%s", purpose, config, last_error)
-    raise LLMUnavailable(str(last_error) if last_error else "nenhum modelo configurado")
+    raise LLMUnavailable(str(last_error) if last_error else "nenhum modelo configurado", transient=transient)

@@ -11,7 +11,8 @@ from app.services.telegram_media import deliver_voice
 from app.database import SessionLocal
 from app.integrations.telegram import TelegramClient, chat_action
 from app.logging_config import configure_bot_logging
-from app.models import SystemSetting, TelegramProcessedUpdate
+from app.models import SystemSetting, TelegramLink, TelegramProcessedUpdate
+from app.services import ai_queue
 
 logger = configure_bot_logging()
 
@@ -42,6 +43,26 @@ def process_callback(client: TelegramClient, update: dict, callback: dict) -> No
             logger.warning("telegram_clear_keyboard_failed update_id=%s", update_key)
     if chat_id and reply:
         client.send_reply(chat_id, reply)
+
+
+def telegram_deliver(client, session_factory=SessionLocal):
+    """Entrega no Telegram a resposta de uma mensagem que estava na fila da IA."""
+    def deliver(user, channel, reply) -> None:
+        if channel != "telegram":
+            return  # app/web leem a resposta do historico gravado
+        with session_factory() as db:
+            chat_id = db.scalar(select(TelegramLink.telegram_chat_id).where(TelegramLink.user_id == user.id))
+        if chat_id:
+            client.send_reply(chat_id, reply)
+    return deliver
+
+
+def resume_pending(client, session_factory=SessionLocal) -> int:
+    try:
+        return ai_queue.process_pending(session_factory, telegram_deliver(client, session_factory))
+    except Exception:
+        logger.exception("ai_pending_cycle_failed")
+        return 0
 
 
 def process_message(client, update: dict, message: dict, session_factory=SessionLocal) -> bool:
@@ -78,6 +99,7 @@ def run() -> None:
                     send_daily_reminders(db, client.send_reply, datetime.now(ZoneInfo("America/Sao_Paulo")))
             except Exception:
                 logger.exception("bill_reminder_cycle_failed")
+            resume_pending(client)  # DeepInfra voltou? responde a fila antes das mensagens novas
             for update in client.get_updates(offset=offset):
                 offset = update["update_id"] + 1
                 callback = update.get("callback_query")
@@ -87,6 +109,7 @@ def run() -> None:
                 message = update.get("message")
                 if not message:
                     continue
+                resume_pending(client)
                 process_message(client, update, message)
         except KeyboardInterrupt:
             logger.info("Worker encerrado.")

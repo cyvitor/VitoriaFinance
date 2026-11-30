@@ -179,6 +179,24 @@ class TelegramConversationMessage(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
 
+class AIPendingRequest(Base):
+    """Mensagem que chegou com a DeepInfra fora; o worker a processa, em ordem, quando a IA voltar."""
+    __tablename__ = "ai_pending_requests"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    message_id: Mapped[int] = mapped_column(
+        ForeignKey("telegram_conversation_messages.id", ondelete="CASCADE"), unique=True)
+    channel: Mapped[str] = mapped_column(String(20), default="telegram")
+    prompt: Mapped[str] = mapped_column(Text)  # texto entregue ao agente (pode diferir do que o chat mostra)
+    reference_date: Mapped[date] = mapped_column(Date)
+    # pending -> processing -> done | expired | failed
+    status: Mapped[str] = mapped_column(String(12), default="pending", server_default="pending", index=True)
+    attempts: Mapped[int] = mapped_column(default=0, server_default="0")
+    last_error: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 class ChatMedia(Base):
     """Private app-chat attachment; file bytes live outside the public static tree."""
     __tablename__ = "chat_media"

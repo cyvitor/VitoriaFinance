@@ -15,6 +15,10 @@ class AIUnavailableError(RuntimeError):
     pass
 
 
+class AIServiceDown(AIUnavailableError):
+    """A DeepInfra esta fora (timeout, sem conexao, 429/5xx): a mensagem vai para a fila e e retomada depois."""
+
+
 class AIResponseFormatError(AIUnavailableError):
     """O provedor respondeu, mas nao entregou a decisao estruturada esperada."""
 

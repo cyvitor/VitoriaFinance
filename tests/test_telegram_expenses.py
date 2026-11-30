@@ -216,7 +216,7 @@ def test_category_recommendation_chooses_valid_merchant_category():
 def test_telegram_message_timestamp_is_used_as_agent_reference_date(monkeypatch):
     captured = {}
 
-    def agent(db, user, text, reference_date=None):
+    def agent(db, user, text, reference_date=None, **kwargs):
         captured["reference_date"] = reference_date
         return "ok"
 
@@ -269,7 +269,7 @@ def test_multiple_expenses_advance_sequentially_after_confirmation():
 
 
 def test_unlinked_telegram_cannot_use_agent(monkeypatch):
-    monkeypatch.setattr("app.automation.telegram_bot.run_financial_agent", lambda *args: "nao deveria executar")
+    monkeypatch.setattr("app.automation.telegram_bot.run_financial_agent", lambda *args, **kwargs: "nao deveria executar")
     with SessionLocal() as db:
         response = handle_message(db, message("quanto gastei?", sender=999))
         assert "nao esta associado" in response

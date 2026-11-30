@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.models import TelegramLink, User
 from app.logging_config import get_bot_logger
 from app.services.telegram_auth import consume_pairing_code
-from app.services.telegram_ai import AIResponseFormatError, AIToolSelectionError, AIUnavailableError
+from app.services.telegram_ai import AIResponseFormatError, AIServiceDown, AIToolSelectionError, AIUnavailableError
 from app.services.telegram_agent import run_financial_agent
 from app.services.fixed_bills import BotReply, handle_bill_callback, handle_bill_text, keyboard_for_recent_action
 from app.services import bot_confirmations, fuel_followup
@@ -107,19 +107,61 @@ def _choice_keyboard(db: Session, user_id: int):
              {"text": "🆕 Despesa nova", "callback_data": f"ec:n:{action.id}"}]]
 
 
-def agent_turn(db: Session, user: User, text: str, message_date, stored_user_content: str | None = None) -> str | BotReply:
-    """Roda o agente na area padrao do usuario e anexa os botoes de confirmacao quando houver."""
+def agent_turn(db: Session, user: User, text: str, message_date, stored_user_content: str | None = None,
+               user_message: TelegramConversationMessage | None = None,
+               resume_note: str | None = None) -> str | BotReply:
+    """Roda o agente na area padrao do usuario e anexa os botoes de confirmacao quando houver.
+
+    A mensagem do usuario e gravada (commit proprio) ANTES da IA: ela nunca se perde e fica com id/horario
+    anteriores aos da resposta. Com a DeepInfra fora, a mensagem vai para a fila e o usuario e avisado na hora.
+    """
+    from app.services import ai_queue
     started = datetime.utcnow()
     db.info.pop("bot_keyboard", None)
     db.info.pop("bot_write_flow", None)
+    if user_message is None:
+        user_message = TelegramConversationMessage(
+            user_id=user.id, role="user", content=(stored_user_content or text)[:4000], channel="telegram",
+            status="processing")
+        db.add(user_message)
+        db.commit()
+        if ai_queue.is_down() or ai_queue.has_pending(db, user.id):
+            # Sem esperar timeout: a IA ja esta fora (ou ha pedidos anteriores na fila, que vem primeiro).
+            return ai_queue.queue_message(db, user, user_message, text, "telegram", message_date)
     extra = {"stored_user_content": stored_user_content} if stored_user_content is not None else {}
-    reply = run_financial_agent(db, user, text, reference_date=message_date, **extra)
+    if resume_note is not None:
+        extra["resume_note"] = resume_note
+    try:
+        reply = run_financial_agent(db, user, text, reference_date=message_date, user_message=user_message, **extra)
+    except AIServiceDown as exc:
+        db.rollback()
+        if resume_note is not None:
+            raise
+        ai_queue.mark_down()
+        return ai_queue.queue_message(db, user, user_message, text, "telegram", message_date, exc)
+    except Exception:
+        db.rollback()
+        if resume_note is None and user_message.status == "processing":
+            user_message.status = "error"  # fica no chat, fora do contexto do modelo
+            db.commit()
+        raise
+    if user_message.status == "processing":  # caminhos que nao reaproveitaram a linha gravada
+        user_message.status = "done"
+        db.commit()
     keyboard = db.info.pop("bot_keyboard", None) or keyboard_for_recent_action(db, user.id, started)
     if not keyboard and db.info.get("bot_write_flow"):
         # Regra: botoes so quando ESTE turno mexeu em algo que aguarda confirmacao (rascunho, acao pendente,
         # escolha). Conversa comum ("oi") nao traz botoes, mesmo havendo pendencia antiga.
         keyboard = bot_confirmations.keyboard_for_pending(db, user.id) or _choice_keyboard(db, user.id)
     return BotReply(reply, keyboard) if keyboard else reply
+
+
+def resume_turn(db: Session, user: User, request, row: TelegramConversationMessage, note: str) -> str | BotReply:
+    """Retoma uma mensagem da fila (DeepInfra voltou) pelo mesmo caminho do texto digitado."""
+    # Sem handle_bill_text: na chegada a mensagem ja passou pelos fluxos locais e foi para a IA.
+    stored = row.content if row.content != request.prompt else None
+    return agent_turn(db, user, request.prompt, request.reference_date, stored_user_content=stored,
+                      user_message=row, resume_note=note)
 
 
 def text_turn(db: Session, user: User, text: str, message_date, stored_user_content: str | None = None) -> str | BotReply:
