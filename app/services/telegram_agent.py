@@ -1106,6 +1106,14 @@ def _user_message(user: User, text: str, channel: str, existing: TelegramConvers
 RESUME_LOCAL_PREFIX = "Voltei, j\u00e1 estou funcionando de novo! "
 
 
+def _resumed_reply(resume_note: str | None, reply: str) -> str:
+    """Primeira resposta apos a queda sempre diz que voltou, mesmo quando o texto vem pronto do backend."""
+    from app.services.ai_queue import is_first_resume
+    if is_first_resume(resume_note) and "voltei" not in _normalized_text(reply[:120]):
+        return (RESUME_LOCAL_PREFIX + reply)[:4000]
+    return reply
+
+
 def run_financial_agent(db: Session, user: User, text: str, reference_date: date | None = None, channel: str = "telegram",
                         user_message: TelegramConversationMessage | None = None,
                         stored_user_content: str | None = None, resume_note: str | None = None) -> str:
@@ -1204,7 +1212,7 @@ Retorne SOMENTE JSON valido em um destes formatos:
     db.add(_user_message(user, text, channel, user_message, stored_user_content))
     if decision.get("action") == "ask_choice":
         db.info["bot_write_flow"] = True
-        reply = str(decision.get("reply") or "")[:4000]
+        reply = _resumed_reply(resume_note, str(decision.get("reply") or "")[:4000])
         db.info["bot_keyboard"] = decision.get("keyboard")
         db.add(TelegramConversationMessage(user_id=user.id, role="assistant", content=reply, channel=channel))
         db.commit()
@@ -1300,6 +1308,7 @@ apresente o saldo livre e a projecao mensal e pergunte o valor aproximado e como
             reply = _balance_snapshot_reply(result, ask_for_details=True)[:4000]
     else:
         raise AIUnavailableError("O modelo nao selecionou uma acao valida")
+    reply = _resumed_reply(resume_note, reply)
     db.add(TelegramConversationMessage(user_id=user.id, role="assistant", content=reply, channel=channel))
     logger.debug("agent_reply user_id=%s reply=%r", user.id, reply)
     db.flush()

@@ -30,6 +30,21 @@ class MediaNotConfigured(MediaProcessingError):
     """O administrador ainda nao configurou a chave ou o modelo do recurso."""
 
 
+class MediaServiceDown(MediaProcessingError):
+    """A DeepInfra esta fora (timeout, sem conexao, 429/5xx): a midia vai para a fila e e retomada depois."""
+
+
+# Conexao curta: com a DeepInfra fora, o usuario recebe o aviso "sem IA" rapido.
+MEDIA_TIMEOUT = httpx.Timeout(120.0, connect=5.0)
+TRANSIENT_STATUS = {408, 409, 425, 429, 500, 502, 503, 504, 520, 522, 524, 529}
+
+
+def _is_down(exc: Exception) -> bool:
+    if isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
+        return True
+    return isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in TRANSIENT_STATUS
+
+
 def setting(db: Session, key: str) -> str | None:
     return db.scalar(select(SystemSetting.value).where(SystemSetting.key == key))
 
@@ -86,7 +101,7 @@ def transcribe_audio(db: Session, data: bytes, filename: str, mime_type: str) ->
             f"https://api.deepinfra.com/v1/inference/{model}",
             headers={"Authorization": f"Bearer {_api_key(db)}"},
             files={"audio": (filename, data, mime_type)},
-            data={"language": "pt"}, timeout=120,
+            data={"language": "pt"}, timeout=MEDIA_TIMEOUT,
         )
         response.raise_for_status()
         result = response.json()
@@ -95,6 +110,8 @@ def transcribe_audio(db: Session, data: bytes, filename: str, mime_type: str) ->
             text = " ".join(str(segment.get("text") or "").strip()
                             for segment in result["segments"] if isinstance(segment, dict)).strip()
     except (httpx.HTTPError, ValueError, TypeError) as exc:
+        if _is_down(exc):
+            raise MediaServiceDown("DeepInfra indisponivel na transcricao") from exc
         raise MediaProcessingError("Não foi possível transcrever o áudio. Verifique o modelo e tente novamente.") from exc
     if not text:
         raise MediaProcessingError("Não consegui identificar fala nesse áudio. Tente gravar novamente.")
@@ -146,13 +163,15 @@ def describe_receipt(db: Session, data: bytes, mime_type: str) -> str:
     ]}], "max_tokens": 700, "temperature": 0}
     try:
         response = httpx.post("https://api.deepinfra.com/v1/openai/chat/completions",
-            headers={"Authorization": f"Bearer {_api_key(db)}"}, json=payload, timeout=120)
+            headers={"Authorization": f"Bearer {_api_key(db)}"}, json=payload, timeout=MEDIA_TIMEOUT)
         response.raise_for_status()
         content = response.json()["choices"][0]["message"]["content"]
         if isinstance(content, list):
             content = " ".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
         text = str(content or "").strip()
     except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError) as exc:
+        if _is_down(exc):
+            raise MediaServiceDown("DeepInfra indisponivel na leitura da imagem") from exc
         raise MediaProcessingError("Não foi possível ler a imagem. Verifique o modelo e tente outra foto.") from exc
     if not text:
         raise MediaProcessingError("Não consegui identificar informações legíveis nesta imagem.")
@@ -227,7 +246,7 @@ def synthesize_speech(db: Session, text: str) -> tuple[bytes, str] | None:
     payload = {"model": model, "input": text[:4000], "voice": voice, "response_format": "mp3"}
     try:
         response = httpx.post("https://api.deepinfra.com/v1/audio/speech",
-            headers={"Authorization": f"Bearer {_api_key(db)}"}, json=payload, timeout=120)
+            headers={"Authorization": f"Bearer {_api_key(db)}"}, json=payload, timeout=MEDIA_TIMEOUT)
         response.raise_for_status()
         mime = response.headers.get("content-type", "").split(";", 1)[0]
         if mime.startswith("audio/"):

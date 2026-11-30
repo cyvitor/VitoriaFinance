@@ -106,19 +106,26 @@ QUEUED_MORE = ("Ainda estou sem IA por aqui. Guardei esta mensagem tamb\u00e9m e
 
 
 def queue_message(db: Session, user: User, user_row: TelegramConversationMessage, prompt: str,
-                  channel: str, reference_date, error: Exception | None = None) -> str:
-    """Marca a mensagem ja gravada como pendente e devolve o aviso natural para o usuario."""
+                  channel: str, reference_date, error: Exception | None = None, kind: str = "text",
+                  media_key: str | None = None, media_mime: str | None = None, media_name: str | None = None,
+                  caption: str | None = None) -> str:
+    """Marca a mensagem ja gravada como pendente e devolve o aviso natural para o usuario.
+
+    Para midia (audio/foto/PDF) o arquivo ja esta guardado em ``media_key`` e e reprocessado na retomada.
+    """
     already = has_pending(db, user.id)
     user_row.status = "pending_ai"
     db.add(AIPendingRequest(user_id=user.id, message_id=user_row.id, channel=channel, prompt=prompt[:8000],
-                            reference_date=reference_date or date.today(),
+                            reference_date=reference_date or date.today(), kind=kind, media_key=media_key,
+                            media_mime=media_mime, media_name=(media_name or None) and media_name[:180],
+                            caption=(caption or None) and caption[:500],
                             last_error=(type(error).__name__ if error else None)))
     reply = QUEUED_MORE if already else QUEUED_FIRST
     # "notice" fica no chat, mas fora da janela do modelo (so entra status done).
     db.add(TelegramConversationMessage(user_id=user.id, role="assistant", content=reply, channel=channel,
                                        status="notice"))
     db.commit()
-    logger.warning("ai_message_queued user_id=%s message_id=%s channel=%s", user.id, user_row.id, channel)
+    logger.warning("ai_message_queued user_id=%s message_id=%s channel=%s kind=%s", user.id, user_row.id, channel, kind)
     return reply
 
 
@@ -138,10 +145,17 @@ def _changes_since(db: Session, user: User, since: datetime) -> str:
     return "Lancamentos criados por ele desde essa mensagem (inclusive pela web):\n" + "\n".join(items)
 
 
+RESUME_FIRST_MARK = "Voce acabou de voltar."
+
+
+def is_first_resume(note: str | None) -> bool:
+    return bool(note) and RESUME_FIRST_MARK in note
+
+
 def resume_note(db: Session, user: User, request: AIPendingRequest, first: bool) -> str:
     sent = _local(request.created_at)
     opening = (
-        "Voce acabou de voltar. Comece a resposta dizendo de forma natural e breve que voltou e ja esta "
+        f"{RESUME_FIRST_MARK} Comece a resposta dizendo de forma natural e breve que voltou e ja esta "
         "operacional de novo (ex.: 'Voltei!'). "
         if first else "Voce ja avisou que voltou; nao repita isso. "
     )
@@ -178,6 +192,7 @@ def process_pending(session_factory, deliver: Deliver, turn=None, now: datetime 
     ``turn(db, user, request, row, note)`` roda o agente; por padrao usa o mesmo caminho do Telegram.
     Retorna quantas mensagens foram respondidas.
     """
+    from app.services.chat_media import MediaServiceDown
     from app.services.telegram_ai import AIServiceDown
     if turn is None:
         from app.automation.telegram_bot import resume_turn as turn
@@ -229,7 +244,7 @@ def process_pending(session_factory, deliver: Deliver, turn=None, now: datetime 
                 db.commit()
                 try:
                     reply = turn(db, user, request, row, resume_note(db, user, request, first))
-                except AIServiceDown as exc:
+                except (AIServiceDown, MediaServiceDown) as exc:
                     db.rollback()
                     request = db.get(AIPendingRequest, request_id)
                     request.status = "pending"

@@ -33,11 +33,22 @@ class DeepInfra:
 
     def __init__(self, up=False, reply="Oi! Estou aqui."):
         self.up, self.reply, self.posts, self.probes, self.timeouts = up, reply, [], 0, []
+        self.media_calls = []
 
-    def post(self, url, headers=None, json=None, timeout=None):
+    transcript = "gastei 30 reais no mercado"
+    vision = "Mercado Bom, R$ 54,90, hoje, cartao"
+
+    def post(self, url, headers=None, json=None, timeout=None, files=None, data=None):
         self.timeouts.append(timeout)
         if not self.up:
             raise httpx.ConnectError("sem rota", request=httpx.Request("POST", url))
+        if "/inference/" in url:  # Whisper
+            self.media_calls.append("audio")
+            return httpx.Response(200, json={"text": self.transcript}, request=httpx.Request("POST", url))
+        if isinstance(json["messages"][0].get("content"), list):  # leitura de imagem
+            self.media_calls.append("image")
+            return httpx.Response(200, json={"choices": [{"message": {"content": self.vision}}]},
+                                  request=httpx.Request("POST", url))
         self.posts.append(json["messages"])
         content = self.reply(json["messages"]) if callable(self.reply) else self.reply
         body = content if isinstance(content, str) and content.startswith("{") else \
@@ -163,7 +174,9 @@ def test_resume_processes_in_order_and_says_it_is_back(deepinfra):
     deepinfra.reply = lambda messages: "resposta para: " + messages[-1]["content"]
     delivered = Delivered()
     assert ai_queue.process_pending(SessionLocal, delivered, force=True) == 2
-    assert [d[2] for d in delivered] == ["resposta para: ta ai?", "resposta para: quanto gastei hoje?"]
+    # a primeira resposta sempre avisa que voltou (o backend completa se o modelo esquecer); a segunda nao repete
+    assert [d[2] for d in delivered] == ["Voltei, j\u00e1 estou funcionando de novo! resposta para: ta ai?",
+                                         "resposta para: quanto gastei hoje?"]
     first_system, second_system = deepinfra.posts[0][0]["content"], deepinfra.posts[1][0]["content"]
     assert "RETOMADA APOS QUEDA DA IA" in first_system and "Voce acabou de voltar" in first_system
     assert "nao repita isso" in second_system  # so a primeira diz que voltou
@@ -176,7 +189,8 @@ def test_resume_processes_in_order_and_says_it_is_back(deepinfra):
         # o modelo enxerga a conversa na ordem certa, sem os avisos de sistema
         from app.services.chat_history import model_window
         assert [r.content for r in model_window(db, user_id)] == [
-            "ta ai?", "quanto gastei hoje?", "resposta para: ta ai?", "resposta para: quanto gastei hoje?"]
+            "ta ai?", "quanto gastei hoje?", "Voltei, j\u00e1 estou funcionando de novo! resposta para: ta ai?",
+            "resposta para: quanto gastei hoje?"]
     assert not ai_queue.is_down()
     assert ai_queue.process_pending(SessionLocal, delivered, force=True) == 0  # nada duplicado
 
@@ -249,3 +263,125 @@ def test_runner_delivers_resumed_reply_on_telegram(deepinfra):
     ai_queue.circuit.next_probe_at = 0  # passou o tempo de espera
     assert runner.resume_pending(client) == 1
     assert client.sent == [("777", "Voltei! Estou funcionando de novo.")]
+
+
+# ---------- midia: audio, foto e PDF ----------
+
+from app.models import ChatMedia  # noqa: E402
+from app.services import telegram_media  # noqa: E402
+from test_telegram_media import FakeTelegram, photo_message, voice_message  # noqa: E402
+
+
+@pytest.fixture
+def media_env(monkeypatch, tmp_path, deepinfra):
+    monkeypatch.setenv("CHAT_MEDIA_STORAGE_DIR", str(tmp_path))
+    with SessionLocal() as db:
+        linked_user(db)
+        db.add_all([SystemSetting(key="audio_transcription_model", value="openai/whisper-large-v3-turbo"),
+                    SystemSetting(key="image_recognition_model", value="meta/vision-model")])
+        db.commit()
+    return deepinfra
+
+
+def pdf_message():
+    return {"document": {"file_id": "D1", "mime_type": "application/pdf", "file_name": "nota.pdf", "file_size": 2000},
+            "caption": "almoco", "from": {"id": 777}, "chat": {"id": 777, "type": "private"}}
+
+
+@pytest.mark.parametrize("kind", ["audio", "image", "pdf"])
+def test_media_with_ai_down_is_stored_queued_and_resumed_naturally(media_env, monkeypatch, tmp_path, kind):
+    deepinfra = media_env
+    if kind == "pdf":
+        monkeypatch.setattr("app.services.statement_balance.extract_pdf",
+                            lambda data: ("", [(b"\xff\xd8jpeg", "image/jpeg")]))
+    payload = {"audio": voice_message(), "image": photo_message("almoco"), "pdf": pdf_message()}[kind]
+    data = {"audio": b"OggS" + b"x" * 3000, "image": b"\xff\xd8foto", "pdf": b"%PDF-1.4 fake"}[kind]
+    with SessionLocal() as db:
+        reply = handle_message(db, payload, media_client=FakeTelegram(data=data))
+        assert reply == ai_queue.QUEUED_FIRST  # aviso natural na hora, sem esperar a IA
+        request = db.scalar(select(AIPendingRequest))
+        assert request.kind == kind and request.status == "pending" and request.media_key
+        media = db.scalar(select(ChatMedia))
+        assert media.message_id == request.message_id and media.storage_key == request.media_key
+        assert (tmp_path / request.media_key).read_bytes() == data  # copia local para reprocessar
+        assert [(r.role, r.status) for r in rows(db)] == [("user", "pending_ai"), ("assistant", "notice")]
+    assert ai_queue.is_down()
+
+    deepinfra.up = True
+    tool = json.dumps({"action": "tool", "tool": "preparar_despesa",
+                       "arguments": {"amount": 54.90, "description": "Mercado Bom"}})
+    deepinfra.reply = (lambda messages: tool if "comprovante" in messages[-1]["content"]
+                       else "Voltei! Vi o seu pedido e preparei o lancamento.")
+    client_sent = []
+    delivered = lambda user, channel, reply: client_sent.append(reply if isinstance(reply, str) else reply.text)
+    assert ai_queue.process_pending(SessionLocal, delivered, force=True) == 1
+    assert deepinfra.media_calls == (["audio"] if kind == "audio" else ["image"])  # reprocessou o arquivo
+    assert "Voltei" in client_sent[0]
+    if kind == "audio":
+        assert "Entendi" in client_sent[0] and deepinfra.transcript[:10] in client_sent[0]
+    assert "RETOMADA APOS QUEDA DA IA" in deepinfra.posts[0][0]["content"]
+    with SessionLocal() as db:
+        history = rows(db)
+        assert [(r.role, r.status) for r in history] == [
+            ("user", "done"), ("assistant", "notice"), ("assistant", "done")]
+        assert history[0].id < history[2].id
+        expected = {"audio": deepinfra.transcript, "image": "Mercado Bom", "pdf": "Mercado Bom"}[kind]
+        assert expected in history[0].content and expected in db.scalar(select(ChatMedia)).transcript
+        assert db.scalar(select(AIPendingRequest.status)) == "done"
+        assert db.scalar(select(func.count(ChatMedia.id))) == 1  # nada duplicado
+    assert ai_queue.process_pending(SessionLocal, delivered, force=True) == 0
+
+
+def test_media_failing_again_on_resume_stays_queued(media_env):
+    deepinfra = media_env
+    with SessionLocal() as db:
+        handle_message(db, photo_message(), media_client=FakeTelegram(data=b"\xff\xd8foto"))
+    deepinfra.up = True
+    original = deepinfra.post
+
+    def vision_down(url, **kwargs):
+        if isinstance((kwargs.get("json") or {}).get("messages", [{}])[0].get("content"), list):
+            raise httpx.ReadTimeout("lento", request=httpx.Request("POST", url))
+        return original(url, **kwargs)
+    import app.services.chat_media as chat_media
+    chat_media.httpx.post = vision_down
+    try:
+        assert ai_queue.process_pending(SessionLocal, lambda *a: None, force=True) == 0
+    finally:
+        chat_media.httpx.post = original
+    with SessionLocal() as db:
+        item = db.scalar(select(AIPendingRequest))
+        assert item.status == "pending" and item.attempts == 1 and rows(db)[0].status == "pending_ai"
+    assert ai_queue.is_down()
+
+
+def test_old_media_asks_for_confirmation_instead_of_reprocessing(media_env):
+    deepinfra = media_env
+    with SessionLocal() as db:
+        handle_message(db, voice_message(), media_client=FakeTelegram())
+        item = db.scalar(select(AIPendingRequest))
+        item.created_at = datetime.utcnow() - timedelta(hours=26)
+        db.commit()
+    deepinfra.up = True
+    sent = []
+    ai_queue.process_pending(SessionLocal, lambda u, c, r: sent.append(r), force=True)
+    assert deepinfra.media_calls == [] and "confirma" in sent[0]
+
+
+def test_agent_down_after_successful_transcription_queues_the_text(media_env, monkeypatch):
+    deepinfra = media_env
+    deepinfra.up = True
+    real_post = deepinfra.post
+
+    def agent_down(url, **kwargs):
+        if "/inference/" in url:
+            return real_post(url, **kwargs)
+        raise httpx.ConnectError("sem rota", request=httpx.Request("POST", url))
+    monkeypatch.setattr(llm_client.httpx, "post", agent_down)
+    with SessionLocal() as db:
+        reply = handle_message(db, voice_message(), media_client=FakeTelegram())
+        text = reply if isinstance(reply, str) else reply.text
+        assert "Entendi" in text and ai_queue.QUEUED_FIRST in text
+        request = db.scalar(select(AIPendingRequest))
+        assert request.kind == "text" and request.prompt == deepinfra.transcript
+        assert db.scalar(select(ChatMedia.message_id)) == request.message_id  # audio fica na mesma mensagem

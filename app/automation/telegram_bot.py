@@ -161,6 +161,9 @@ def agent_turn(db: Session, user: User, text: str, message_date, stored_user_con
 
 def resume_turn(db: Session, user: User, request, row: TelegramConversationMessage, note: str) -> str | BotReply:
     """Retoma uma mensagem da fila (DeepInfra voltou) pelo mesmo caminho do texto digitado."""
+    if request.kind and request.kind != "text":
+        from app.services import telegram_media
+        return telegram_media.resume_media(db, user, request, row, note)
     # Sem handle_bill_text: na chegada a mensagem ja passou pelos fluxos locais e foi para a IA.
     stored = row.content if row.content != request.prompt else None
     return agent_turn(db, user, request.prompt, request.reference_date, stored_user_content=stored,

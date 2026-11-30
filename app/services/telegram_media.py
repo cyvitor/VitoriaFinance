@@ -16,8 +16,8 @@ from app.logging_config import get_bot_logger
 from app.models import ChatMedia, TelegramConversationMessage, User
 from app.services import chat_media
 from app.services.chat_media import (IMAGE_TRANSCRIPT_PREFIX, MAX_MEDIA_BYTES, MediaNotConfigured,
-                                     MediaProcessingError, describe_receipt, looks_like_noise, store_bytes,
-                                     synthesize_speech, transcribe_audio)
+                                     MediaProcessingError, MediaServiceDown, describe_receipt, looks_like_noise,
+                                     read_bytes, store_bytes, synthesize_speech, transcribe_audio)
 from app.services.fixed_bills import BotReply
 
 logger = get_bot_logger()
@@ -184,10 +184,15 @@ def _handle_audio(db: Session, user: User, media: dict, client, message_date) ->
         return MSG_DOWNLOAD
     if len(data) < MIN_AUDIO_BYTES:
         return MSG_NOISE
+    name = media.get("name") or "voz.ogg"
+    if _ai_unavailable(db, user):
+        return _queue_media(db, user, "audio", data, mime, name, "", message_date)
     try:
         transcript = transcribe_audio(db, data, media.get("name") or "audio", mime)
     except MediaNotConfigured:
         return MSG_AUDIO_OFF
+    except MediaServiceDown as exc:
+        return _queue_media(db, user, "audio", data, mime, name, "", message_date, exc)
     except MediaProcessingError as exc:
         return MSG_NOISE if "identificar fala" in str(exc) else MSG_AUDIO_FAIL
     if looks_like_noise(transcript, duration or None):
@@ -214,7 +219,8 @@ def _handle_audio(db: Session, user: User, media: dict, client, message_date) ->
 
 
 def _document_reply(db: Session, user: User, extracted: str, message_date, caption: str = "",
-                    stored: str | None = None):
+                    stored: str | None = None, user_message: TelegramConversationMessage | None = None,
+                    resume_note: str | None = None):
     """Extrato vira ajuste de saldo; comprovante segue o fluxo de um gasto; dúvida pergunta ao usuário."""
     from app.automation import telegram_bot
     from app.services.statement_balance import classify_financial_document
@@ -230,7 +236,8 @@ def _document_reply(db: Session, user: User, extracted: str, message_date, capti
         text, keyboard = statement_balance.ask_which(db, user, body, message_date)
         return text, keyboard, "unknown"
     prompt = receipt_prompt(extracted, caption)
-    reply = telegram_bot.agent_turn(db, user, prompt[:4000], message_date, stored_user_content=stored)
+    reply = telegram_bot.agent_turn(db, user, prompt[:4000], message_date, stored_user_content=stored,
+                                    user_message=user_message, resume_note=resume_note)
     reply_text, keyboard = _split(reply)
     return reply_text, keyboard, "receipt"
 
@@ -245,17 +252,22 @@ def _handle_pdf(db: Session, user: User, message: dict, media: dict, client, mes
         text, images = extract_pdf(data)
     except StatementReadError:
         return MSG_PDF_UNREADABLE
+    caption = " ".join((message.get("caption") or "").split())[:500]
+    name = media.get("name") or "documento.pdf"
     if len(text) < 40 and images:
         image, mime = images[0]
+        if _ai_unavailable(db, user):
+            return _queue_media(db, user, "pdf", data, "application/pdf", name, caption, message_date)
         try:
             text = describe_receipt(db, image, mime)
         except MediaNotConfigured:
             return MSG_IMAGE_OFF
+        except MediaServiceDown as exc:
+            return _queue_media(db, user, "pdf", data, "application/pdf", name, caption, message_date, exc)
         except MediaProcessingError:
             text = text or ""
     if len((text or "").strip()) < 20:
         return MSG_PDF_UNREADABLE
-    caption = " ".join((message.get("caption") or "").split())[:500]
     before_id = _last_message_id(db, user.id)
     stored = f"Documento enviado.\n{text[:3500]}" + (f"\nLegenda: {caption}" if caption else "")
     reply_text, keyboard, kind = _document_reply(db, user, text, message_date, caption, stored=stored[:4000])
@@ -272,13 +284,18 @@ def _handle_image(db: Session, user: User, message: dict, media: dict, client, m
         data, _path = client.download_file(media["file_id"], MAX_MEDIA_BYTES)
     except TelegramDownloadError:
         return MSG_DOWNLOAD
+    caption = " ".join((message.get("caption") or "").split())[:500]
+    name = media.get("name") or "foto.jpg"
+    if _ai_unavailable(db, user):
+        return _queue_media(db, user, "image", data, mime, name, caption, message_date)
     try:
         extracted = describe_receipt(db, data, mime)
     except MediaNotConfigured:
         return MSG_IMAGE_OFF
+    except MediaServiceDown as exc:
+        return _queue_media(db, user, "image", data, mime, name, caption, message_date, exc)
     except MediaProcessingError:
         return MSG_IMAGE_FAIL
-    caption = " ".join((message.get("caption") or "").split())[:500]
     transcript = f"{IMAGE_TRANSCRIPT_PREFIX}{extracted}"
     stored = f"Comprovante enviado.\n{transcript}" + (f"\nLegenda: {caption}" if caption else "")
     before_id = _last_message_id(db, user.id)
@@ -286,6 +303,137 @@ def _handle_image(db: Session, user: User, message: dict, media: dict, client, m
     _persist(db, user, before_id, stored, reply_text,
              "statement_image" if kind == "statement" else "receipt_image",
              data, media.get("name") or "foto.jpg", mime, transcript)
+    return BotReply(reply_text, keyboard)
+
+
+QUEUED_LABEL = {"audio": "\u00c1udio enviado (aguardando a IA voltar para transcrever).",
+                "image": "Comprovante enviado (aguardando a IA voltar para ler).",
+                "pdf": "Documento enviado (aguardando a IA voltar para ler)."}
+MEDIA_KIND = {"audio": "audio_user", "image": "receipt_image", "pdf": "receipt_image"}
+
+
+def _ai_unavailable(db: Session, user: User) -> bool:
+    """DeepInfra ja marcada como fora (ou pedidos anteriores na fila): nem tenta, guarda e avisa na hora."""
+    from app.services import ai_queue
+    return ai_queue.is_down() or ai_queue.has_pending(db, user.id)
+
+
+def _queue_media(db: Session, user: User, kind: str, data: bytes, mime: str, name: str, caption: str,
+                 message_date, error: Exception | None = None) -> str:
+    """Guarda a midia (copia local, privada) e a mensagem antes de qualquer IA; a retomada reprocessa o arquivo."""
+    from app.services import ai_queue
+    db.rollback()
+    if error is not None:
+        ai_queue.mark_down()
+    content = QUEUED_LABEL[kind] + (f"\nLegenda: {caption}" if caption else "")
+    row = TelegramConversationMessage(user_id=user.id, role="user", content=content[:4000], channel="telegram",
+                                      status="processing")
+    db.add(row)
+    db.flush()
+    key = store_bytes(data, mime)
+    db.add(ChatMedia(user_id=user.id, message_id=row.id, kind=MEDIA_KIND[kind], storage_key=key,
+                     filename=name[:180], mime_type=mime, transcript=None))
+    db.commit()
+    return ai_queue.queue_message(db, user, row, "", "telegram", message_date, error, kind=kind, media_key=key,
+                                  media_mime=mime, media_name=name, caption=caption)
+
+
+def _resume_prefix(note: str | None, text: str) -> str:
+    from app.services import ai_queue
+    from app.services.telegram_agent import RESUME_LOCAL_PREFIX
+    return RESUME_LOCAL_PREFIX + text if ai_queue.is_first_resume(note) else text
+
+
+def _resume_local_reply(db: Session, user: User, row: TelegramConversationMessage, stored: str, reply_text: str,
+                        note: str | None) -> str:
+    """Resposta sem IA (ruido, extrato, PDF ilegivel) para uma midia da fila: fecha a conversa no historico."""
+    reply_text = _resume_prefix(note, reply_text)
+    row.content, row.status = stored[:4000], "done"
+    db.add(TelegramConversationMessage(user_id=user.id, role="assistant", content=reply_text[:4000],
+                                       channel=row.channel))
+    db.commit()
+    return reply_text
+
+
+def _media_row(db: Session, row: TelegramConversationMessage, key: str | None) -> ChatMedia | None:
+    return db.scalar(select(ChatMedia).where(ChatMedia.message_id == row.id, ChatMedia.storage_key == key))
+
+
+def resume_media(db: Session, user: User, request, row: TelegramConversationMessage, note: str) -> str | BotReply:
+    """Reprocessa audio/foto/PDF guardados na fila: transcricao/leitura e depois o mesmo agente.
+
+    ``MediaServiceDown``/``AIServiceDown`` sobem para a fila tentar de novo; nada e gravado em dobro porque a
+    mensagem do usuario e a mesma linha (``row``) e as gravacoes financeiras continuam pedindo confirmacao.
+    """
+    from app.automation import telegram_bot
+    try:
+        data = read_bytes(request.media_key or "")
+    except (FileNotFoundError, OSError):
+        return _resume_local_reply(db, user, row, row.content, MSG_DOWNLOAD, note)
+    media = _media_row(db, row, request.media_key)
+    caption = request.caption or ""
+    when = request.reference_date
+    if request.kind == "audio":
+        try:
+            transcript = transcribe_audio(db, data, request.media_name or "audio", request.media_mime)
+        except MediaServiceDown:
+            raise
+        except MediaNotConfigured:
+            return _resume_local_reply(db, user, row, row.content, MSG_AUDIO_OFF, note)
+        except MediaProcessingError as exc:
+            return _resume_local_reply(db, user, row, row.content,
+                                       MSG_NOISE if "identificar fala" in str(exc) else MSG_AUDIO_FAIL, note)
+        if looks_like_noise(transcript, None):
+            return _resume_local_reply(db, user, row, row.content, MSG_NOISE, note)
+        stored = f"\u00c1udio enviado. Transcri\u00e7\u00e3o: {transcript}"
+        if media is not None:
+            media.transcript = transcript
+        reply = telegram_bot.agent_turn(db, user, transcript, when, stored_user_content=stored,
+                                        user_message=row, resume_note=note)
+        reply_text, keyboard = _split(reply)
+        echo = f"\U0001f399\ufe0f Entendi: \u201c{_snippet(transcript)}\u201d"
+        return BotReply(f"{echo}\n\n{reply_text}", keyboard)
+    if request.kind == "pdf":
+        from app.services.statement_balance import StatementReadError, extract_pdf
+        try:
+            text, images = extract_pdf(data)
+        except StatementReadError:
+            return _resume_local_reply(db, user, row, row.content, MSG_PDF_UNREADABLE, note)
+        if len(text) < 40 and images:
+            image, mime = images[0]
+            try:
+                text = describe_receipt(db, image, mime)
+            except MediaServiceDown:
+                raise
+            except MediaNotConfigured:
+                return _resume_local_reply(db, user, row, row.content, MSG_IMAGE_OFF, note)
+            except MediaProcessingError:
+                text = text or ""
+        if len((text or "").strip()) < 20:
+            return _resume_local_reply(db, user, row, row.content, MSG_PDF_UNREADABLE, note)
+        extracted = text
+        stored = f"Documento enviado.\n{text[:3500]}" + (f"\nLegenda: {caption}" if caption else "")
+    else:
+        try:
+            extracted = describe_receipt(db, data, request.media_mime)
+        except MediaServiceDown:
+            raise
+        except MediaNotConfigured:
+            return _resume_local_reply(db, user, row, row.content, MSG_IMAGE_OFF, note)
+        except MediaProcessingError:
+            return _resume_local_reply(db, user, row, row.content, MSG_IMAGE_FAIL, note)
+        stored = f"Comprovante enviado.\n{IMAGE_TRANSCRIPT_PREFIX}{extracted}" + (
+            f"\nLegenda: {caption}" if caption else "")
+    if media is not None:
+        media.transcript = extracted[:4000]
+    reply_text, keyboard, kind = _document_reply(db, user, extracted, when, caption, stored=stored[:4000],
+                                                 user_message=row, resume_note=note)
+    if kind != "receipt":  # extrato/duvida: fluxo local, sem agente
+        if media is not None:
+            media.kind = "statement_pdf" if request.kind == "pdf" else "statement_image"
+        reply_text = _resume_local_reply(db, user, row, stored, reply_text, note)
+    else:
+        db.commit()
     return BotReply(reply_text, keyboard)
 
 
