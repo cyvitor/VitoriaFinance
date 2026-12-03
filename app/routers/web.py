@@ -30,7 +30,7 @@ from app.services.card_billing import (
     card_invoice_is_closed, card_purchase_competence, shift_month as shift_competence_month,
 )
 from app.services.monthly_projection import monthly_budget_positions, projection_budget_remaining
-from app.services.accounting_periods import current_open_month
+from app.services.accounting_periods import earliest_open_month as resolve_earliest_open_month
 from app.services.telegram_auth import PAIRING_TTL_MINUTES, create_pairing_code, unlink_telegram
 from scripts.seed import seed_categories
 
@@ -258,8 +258,8 @@ def shift_month(value: date, offset: int) -> date:
 
 
 def earliest_open_month(db: Session, workspace_id: int, today: date) -> tuple[int, int]:
-    """Use the current competence if open, otherwise its next open successor."""
-    return current_open_month(db, workspace_id, today)
+    """Usa o mês ainda em aberto (seguinte ao último fechamento), não o mês do calendário."""
+    return resolve_earliest_open_month(db, workspace_id, today)
 
 
 @router.get("/login", response_class=HTMLResponse)

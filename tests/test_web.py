@@ -46,8 +46,9 @@ def test_month_defaults_to_current_open_period(client):
         else:
             current.is_closed = True
         db.commit()
-        expected_month = min(date.today().month + 1, 12)
-        assert earliest_open_month(db, workspace_id, date.today()) == (date.today().year, expected_month)
+        next_year = date.today().year + (1 if date.today().month == 12 else 0)
+        next_month = 1 if date.today().month == 12 else date.today().month + 1
+        assert earliest_open_month(db, workspace_id, date.today()) == (next_year, next_month)
 
 
 def test_login_dashboard_and_change_password(client):
@@ -1058,3 +1059,22 @@ def test_financing_edit_corrects_installments_without_payments(client):
     client.post(f"/financings/{financing_id}/edit", data={**base, "paid_installments": "12", "total_installments": "12"})
     with SessionLocal() as db:
         assert db.get(Financing, financing_id).status == "paid" and not db.get(RecurrenceRule, rule_id).is_active
+
+
+def test_month_view_defaults_to_still_open_month_and_honors_explicit_query(client):
+    seed_test()
+    client.post('/login', data={'username': 'vh', 'password': '123456'})
+    today = date.today()
+    previous_year, previous_month = ((today.year * 12 + today.month - 2) // 12, (today.year * 12 + today.month - 2) % 12 + 1)
+    two_ago_year, two_ago_month = ((today.year * 12 + today.month - 3) // 12, (today.year * 12 + today.month - 3) % 12 + 1)
+    with SessionLocal() as db:
+        workspace_id = db.scalar(select(Workspace.id))
+        db.add(AccountingPeriod(workspace_id=workspace_id, year=two_ago_year, month=two_ago_month, is_closed=True))
+        db.commit()
+        assert earliest_open_month(db, workspace_id, today) == (previous_year, previous_month)
+    page = client.get('/month')
+    assert page.status_code == 200
+    assert f'<span class="macro-month">{previous_month:02d}</span>' in page.text
+    explicit = client.get(f'/month?year={today.year}&month={today.month}')
+    assert explicit.status_code == 200
+    assert f'<span class="macro-month">{today.month:02d}</span>' in explicit.text
