@@ -1078,3 +1078,12 @@ def test_month_view_defaults_to_still_open_month_and_honors_explicit_query(clien
     explicit = client.get(f'/month?year={today.year}&month={today.month}')
     assert explicit.status_code == 200
     assert f'<span class="macro-month">{today.month:02d}</span>' in explicit.text
+
+
+def test_dashboard_open_month_links_use_still_open_month(client):
+    seed_test()
+    client.post('/login', data={'username': 'vh', 'password': '123456'})
+    page = client.get('/')
+    assert page.status_code == 200
+    assert page.text.count('href="/month">Abrir Visão mês') == 2
+    assert f'/month?year={date.today().year}&month={date.today().month}' not in page.text
