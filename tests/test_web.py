@@ -1087,3 +1087,17 @@ def test_dashboard_open_month_links_use_still_open_month(client):
     assert page.status_code == 200
     assert page.text.count('href="/month">Abrir Visão mês') == 2
     assert f'/month?year={date.today().year}&month={date.today().month}' not in page.text
+
+
+def test_month_year_switch_from_december_opens_january(client):
+    seed_test()
+    client.post("/login", data={"username": "vh", "password": "123456"})
+    december = client.get("/month?year=2026&month=12")
+    assert december.status_code == 200
+    assert 'href="/month?year=2027&month=1"' in december.text
+    assert 'href="/month?year=2027&month=12"' not in december.text
+    # Previous year keeps the selected month.
+    assert 'href="/month?year=2025&month=12"' in december.text
+    november = client.get("/month?year=2026&month=11")
+    assert november.status_code == 200
+    assert 'href="/month?year=2027&month=11"' in november.text
