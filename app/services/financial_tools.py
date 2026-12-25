@@ -2,8 +2,9 @@ from calendar import monthrange
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import json
+import unicodedata
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -205,28 +206,255 @@ def _resolve_category(db: Session, context: UserAccessContext, value: str | None
     raise ToolError("Categoria ambigua: " + ", ".join(item.name for item in partial))
 
 
+def _normalize_search_text(value) -> str:
+    text = unicodedata.normalize("NFKD", str(value or "").casefold())
+    text = "".join(char for char in text if not unicodedata.combining(char))
+    text = "".join(char if char.isalnum() else " " for char in text)
+    return " ".join(text.split())
+
+
+def _compact_search_text(value) -> str:
+    return _normalize_search_text(value).replace(" ", "")
+
+
+def _edit_distance(left: str, right: str) -> int:
+    if left == right:
+        return 0
+    if len(left) < len(right):
+        left, right = right, left
+    previous = list(range(len(right) + 1))
+    for i, char_left in enumerate(left, 1):
+        current = [i]
+        for j, char_right in enumerate(right, 1):
+            current.append(min(
+                previous[j] + 1,
+                current[j - 1] + 1,
+                previous[j - 1] + (char_left != char_right),
+            ))
+        previous = current
+    return previous[-1]
+
+
+def _fuzzy_contains(query_compact: str, text_compact: str) -> bool:
+    if not query_compact or not text_compact or len(query_compact) < 4:
+        return False
+    threshold = 1 if len(query_compact) <= 5 else 2
+    if abs(len(text_compact) - len(query_compact)) <= threshold \
+            and _edit_distance(query_compact, text_compact) <= threshold:
+        return True
+    query_length = len(query_compact)
+    for window_length in range(max(1, query_length - threshold), query_length + threshold + 1):
+        if window_length > len(text_compact):
+            break
+        for start in range(0, len(text_compact) - window_length + 1):
+            if _edit_distance(query_compact, text_compact[start:start + window_length]) <= threshold:
+                return True
+    return False
+
+
+def _match_transactions_by_search(items: list[Transaction], term: str) -> tuple[list[Transaction], bool]:
+    query_normalized = _normalize_search_text(term)
+    query_compact = _compact_search_text(term)
+    if not query_compact:
+        return [], False
+    exact: list[Transaction] = []
+    approximate: list[Transaction] = []
+    for item in items:
+        is_exact = False
+        is_approximate = False
+        for value in (item.description, item.notes):
+            normalized = _normalize_search_text(value)
+            compact = _compact_search_text(value)
+            if (query_normalized and query_normalized in normalized) or (query_compact in compact):
+                is_exact = True
+                break
+            if _fuzzy_contains(query_compact, compact):
+                is_approximate = True
+        if is_exact:
+            exact.append(item)
+        elif is_approximate:
+            approximate.append(item)
+    if exact:
+        return exact, False
+    return approximate, bool(approximate)
+
+
+def _category_matches(item: Transaction, category_name: str) -> bool:
+    if not item.category:
+        return False
+    term = _normalize_search_text(category_name)
+    if not term:
+        return False
+    return term in _normalize_search_text(item.category.name) \
+        or term in _normalize_search_text(item.category.parent_name)
+
+
+def _category_exists(db: Session, context: UserAccessContext, category_name: str) -> bool:
+    term = _normalize_search_text(category_name)
+    if not term:
+        return False
+    categories = db.scalars(select(Category).where(
+        Category.workspace_id.in_(context.workspace_ids),
+    )).all()
+    return any(
+        term in _normalize_search_text(category.name)
+        or term in _normalize_search_text(category.parent_name)
+        for category in categories
+    )
+
+
+def _name_matches(requested: str, name: str) -> bool:
+    normalized = _normalize_search_text(requested)
+    compact = _compact_search_text(requested)
+    name_normalized = _normalize_search_text(name)
+    name_compact = _compact_search_text(name)
+    if not normalized or not name_normalized:
+        return False
+    return normalized in name_normalized or name_normalized in normalized \
+        or (compact and (compact in name_compact or name_compact in compact))
+
+
+def _resolve_card_for_query(db: Session, context: UserAccessContext, value) -> Card | None:
+    requested = str(value or "").strip()
+    if not requested:
+        return None
+    normalized = _normalize_search_text(requested)
+    compact = _compact_search_text(requested)
+    cards = db.scalars(select(Card).join(Account, Account.id == Card.account_id).where(
+        Account.person_id.in_(context.allowed_person_ids),
+        Card.workspace_id.in_(context.workspace_ids),
+    ).order_by(Card.name)).all()
+    exact = [
+        card for card in cards
+        if _normalize_search_text(card.name) == normalized
+        or _compact_search_text(card.name) == compact
+    ]
+    matches = exact or [
+        card for card in cards
+        if _name_matches(requested, card.name)
+    ]
+    if not matches:
+        raise ToolError(f"Cartao '{requested}' nao encontrado ou sem permissao")
+    if len(matches) > 1:
+        raise ToolError("Cartao ambiguo: " + ", ".join(card.name for card in matches))
+    return matches[0]
+
+
+def _resolve_account_for_query(db: Session, context: UserAccessContext, value) -> Account | None:
+    requested = str(value or "").strip()
+    if not requested:
+        return None
+    normalized = _normalize_search_text(requested)
+    compact = _compact_search_text(requested)
+    accounts = db.scalars(select(Account).where(
+        Account.person_id.in_(context.allowed_person_ids),
+        Account.workspace_id.in_(context.workspace_ids),
+    ).order_by(Account.name)).all()
+    exact = [
+        account for account in accounts
+        if _normalize_search_text(account.name) == normalized
+        or _compact_search_text(account.name) == compact
+    ]
+    matches = exact or [
+        account for account in accounts
+        if _name_matches(requested, account.name)
+    ]
+    if not matches:
+        raise ToolError(f"Conta '{requested}' nao encontrada ou sem permissao")
+    if len(matches) > 1:
+        raise ToolError("Conta ambigua: " + ", ".join(account.name for account in matches))
+    return matches[0]
+
+
+def _parse_status_filter(value) -> TransactionStatus | None:
+    if value in (None, ""):
+        return None
+    normalized = _normalize_search_text(value)
+    if normalized in ("pending", "pendente", "pendentes", "em aberto", "aberto", "abertos", "open"):
+        return TransactionStatus.pending
+    if normalized in ("paid", "pago", "paga", "pagos", "pagas", "concluido", "quitado"):
+        return TransactionStatus.paid
+    if normalized in ("all", "todos", "todas"):
+        return None
+    raise ToolError("status invalido; use pending ou paid")
+
+
 def query_transactions(db: Session, context: UserAccessContext, args: dict, kind: TransactionType) -> dict:
     start, end = _period(args)
     person = _resolve_person(db, context, args.get("area")) if args.get("area") else None
+    basis_raw = args.get("period_basis") if args.get("period_basis") not in (None, "") else args.get("date_basis")
+    basis = str(basis_raw or "purchase").strip().casefold()
+    if basis in ("purchase", "compra", "transaction_date", "data_compra"):
+        basis = "purchase"
+    elif basis in ("competence", "competencia", "competência", "invoice", "fatura"):
+        basis = "competence"
+    else:
+        raise ToolError("period_basis invalido; use purchase ou competence")
+    competence_raw = args.get("competence") if args.get("competence") not in (None, "") else args.get("competencia")
+    competence_month = _invoice_month(competence_raw)
+    explicit_dates = bool(args.get("start_date") or args.get("end_date"))
     query = select(Transaction).where(
         *_base_transaction_filters(context), Transaction.transaction_type == kind,
-        Transaction.transaction_date.between(start, end),
     )
     if person:
         query = query.where(Transaction.person_id == person.id)
-    category_name = args.get("category")
-    if category_name:
-        query = query.join(Category, Category.id == Transaction.category_id).where(or_(
-            func.lower(Category.name).contains(category_name.casefold()),
-            func.lower(Category.parent_name).contains(category_name.casefold()),
-        ))
-    count = db.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0
-    total = db.scalar(select(func.coalesce(func.sum(Transaction.amount), 0)).where(
-        Transaction.id.in_(select(query.order_by(None).subquery().c.id))
-    ))
+    if competence_month:
+        competence_year, competence_number = competence_month
+        query = query.where(
+            Transaction.competence_year == competence_year,
+            Transaction.competence_month == competence_number,
+        )
+        if basis == "purchase" and explicit_dates:
+            query = query.where(Transaction.transaction_date.between(start, end))
+    elif basis == "competence":
+        query = query.where(
+            (Transaction.competence_year * 100 + Transaction.competence_month).between(
+                start.year * 100 + start.month, end.year * 100 + end.month,
+            )
+        )
+    else:
+        query = query.where(Transaction.transaction_date.between(start, end))
+    card = _resolve_card_for_query(db, context, args.get("card"))
+    if card:
+        query = query.where(Transaction.card_id == card.id)
+    account = _resolve_account_for_query(db, context, args.get("account"))
+    if account:
+        query = query.where(Transaction.account_id == account.id)
+    status_filter = _parse_status_filter(args.get("status"))
+    if status_filter:
+        query = query.where(Transaction.status == status_filter)
+    category_name = str(args.get("category")).strip() if args.get("category") not in (None, "") else None
+    search_term = None
+    for key in ("search", "description", "query", "text", "term", "merchant"):
+        if args.get(key) not in (None, "") and str(args.get(key)).strip():
+            search_term = str(args.get(key)).strip()
+            break
     all_items = db.scalars(query.order_by(Transaction.transaction_date.desc(), Transaction.id.desc())).all()
+    filtered = list(all_items)
+    if category_name:
+        filtered = [item for item in filtered if _category_matches(item, category_name)]
+    approximate_match = False
+    category_fallback = None
+    category_registered = bool(category_name) and _category_exists(db, context, category_name)
+    if search_term:
+        filtered, approximate_match = _match_transactions_by_search(filtered, search_term)
+    elif category_name and not filtered and not category_registered:
+        fallback_matches, fallback_approximate = _match_transactions_by_search(all_items, category_name)
+        if fallback_matches:
+            filtered = fallback_matches
+            approximate_match = fallback_approximate
+            category_fallback = {
+                "applied": True,
+                "requested_category": category_name,
+                "search": category_name,
+                "message": "Categoria nao cadastrada no workspace; busca refeita por descricao e observacoes",
+            }
+            search_term = category_name
+            category_name = None
+    count = len(filtered)
+    total = sum((Decimal(item.amount) for item in filtered), Decimal(0))
     breakdown = {}
-    for item in all_items:
+    for item in filtered:
         method = (item.payment_method or "").casefold()
         if item.card_id and method in ("crédito", "credito", "credit"):
             key = "cartao_credito"
@@ -246,12 +474,56 @@ def query_transactions(db: Session, context: UserAccessContext, args: dict, kind
         })
         bucket["amount"] += Decimal(item.amount)
         bucket["count"] += 1
-    items = all_items[:20]
+    raw_limit = args.get("limit")
+    if raw_limit in (None, ""):
+        limit = None
+    else:
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError) as exc:
+            raise ToolError("limit invalido") from exc
+        if limit <= 0:
+            raise ToolError("limit deve ser maior que zero")
+    raw_offset = args.get("offset")
+    if raw_offset in (None, ""):
+        offset = 0
+    else:
+        try:
+            offset = int(raw_offset)
+        except (TypeError, ValueError) as exc:
+            raise ToolError("offset invalido") from exc
+        if offset < 0:
+            raise ToolError("offset nao pode ser negativo")
+    if limit is None and not search_term:
+        limit = 20
+    page = filtered[offset:] if limit is None else filtered[offset:offset + limit]
+    items_returned = len(page)
+    truncated = items_returned < count
+    list_note = None
+    if truncated:
+        list_note = (
+            f"Lista parcial: exibindo {items_returned} de {count} lançamentos (offset={offset}). "
+            "Nao conclua que um lancamento nao existe a partir desta lista parcial; "
+            "refine os filtros ou use limit/offset."
+        )
+    elif category_name and category_registered and not filtered and not search_term:
+        list_note = "Categoria cadastrada, mas sem lancamentos para o periodo e filtros informados."
     return {
         "type": kind.value, "start_date": start.isoformat(), "end_date": end.isoformat(),
+        "period_basis": basis,
+        "competence": f"{competence_month[0]:04d}-{competence_month[1]:02d}" if competence_month else None,
         "area": person.name if person else "todas as areas permitidas",
-        "category": category_name, "total": _money(total),
-        "count": count,
+        "category": category_name, "search": search_term,
+        "search_fields": ["description", "notes"],
+        "approximate_match": approximate_match,
+        "category_fallback": category_fallback,
+        "card": card.name if card else None,
+        "account": account.name if account else None,
+        "status": status_filter.value if status_filter else None,
+        "total": _money(total), "count": count, "total_count": count,
+        "items_returned": items_returned, "truncated": truncated,
+        "has_more": offset + items_returned < count,
+        "limit": limit, "offset": offset, "list_note": list_note,
         "payment_breakdown": [
             {**bucket, "amount": _money(bucket["amount"])} for bucket in breakdown.values()
         ],
@@ -261,13 +533,16 @@ def query_transactions(db: Session, context: UserAccessContext, args: dict, kind
             "statuses": "lançamentos pagos e pendentes; cancelados excluídos",
         },
         "items": [{"date": item.transaction_date.isoformat(), "description": item.description,
+                   "notes": item.notes,
                    "amount": _money(item.amount), "area": item.person.name if item.person else None,
                    "category": item.category.name if item.category else None,
+                   "competence": (f"{item.competence_year:04d}-{item.competence_month:02d}"
+                                  if item.competence_year and item.competence_month else None),
                    "payment_method": item.payment_method,
                    "card": item.card.name if item.card else None,
                    "account": item.account.name if item.account else None,
-                   "status": item.status.value} for item in items[:20]],
-        "truncated": count > 20,
+                   "status": item.status.value,
+                   "approximate_match": approximate_match} for item in page],
     }
 
 

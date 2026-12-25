@@ -40,8 +40,8 @@ Ferramentas permitidas e argumentos:
 - consultar_cartoes: {"area": texto opcional}
 - consultar_categorias_receita: {"area": texto opcional}
 - consultar_gastos_cartao: {"card":texto opcional,"start_date":"YYYY-MM-DD" opcional,"end_date":"YYYY-MM-DD" opcional}
-- consultar_receitas: {"start_date":"YYYY-MM-DD" opcional,"end_date":"YYYY-MM-DD" opcional,"area":texto opcional,"category":texto opcional}
-- consultar_despesas: mesmos filtros de consultar_receitas
+- consultar_receitas: {"start_date":"YYYY-MM-DD" opcional,"end_date":"YYYY-MM-DD" opcional,"area":texto opcional,"category":texto opcional (nome da categoria cadastrada),"search":texto opcional (busca por descricao, observacoes e estabelecimento),"card":texto opcional,"account":texto opcional,"status":"pending|paid" opcional,"competence":"YYYY-MM" opcional,"period_basis":"purchase|competence" opcional,"limit":inteiro opcional,"offset":inteiro opcional}
+- consultar_despesas: mesmos filtros de consultar_receitas. Para perguntas como "quanto gastei com X" (nome de estabelecimento/descricao) use search com o nome, NUNCA category. category e apenas o nome da categoria cadastrada (ex.: "Trabalho > Software"). O periodo padrao e pela data da compra; use competence ou period_basis="competence" somente quando o usuario pedir competencia/fatura explicitamente. O resultado traz total, count/total_count, items_returned e truncated; quando truncated for verdadeiro a lista e parcial.
 - consultar_resumo_mensal: {"start_date":"YYYY-MM-DD" opcional,"end_date":"YYYY-MM-DD" opcional,"area":texto opcional}
 - consultar_orcamentos: {"area":texto opcional,"reference_date":"YYYY-MM-DD" opcional}
 - consultar_orcamento_categoria: {"area":texto,"category":texto,"reference_date":"YYYY-MM-DD" opcional,"planned_spending":numero opcional}
@@ -706,6 +706,43 @@ def _fuel_conversation_reply(db: Session, user: User, text: str) -> str | None:
     return None
 
 
+SENSITIVE_ARGUMENT_MARKERS = ("password", "senha", "token", "secret", "api_key", "authorization", "chave")
+
+
+def _safe_tool_arguments(arguments: dict | None) -> dict:
+    """Resumo dos argumentos para log INFO, sem mensagens integrais nem segredos."""
+    def scrub(value):
+        if isinstance(value, dict):
+            result = {}
+            for key, item in value.items():
+                key_text = str(key)
+                if key_text.startswith("_") or any(marker in key_text.casefold()
+                                                   for marker in SENSITIVE_ARGUMENT_MARKERS):
+                    continue
+                result[key_text] = scrub(item)
+            return result
+        if isinstance(value, (list, tuple)):
+            return [scrub(item) for item in list(value)[:20]]
+        if isinstance(value, str):
+            return value if len(value) <= 160 else value[:160] + "..."
+        return value
+    return scrub(arguments or {})
+
+
+def _tool_result_log_summary(result: dict | None) -> dict:
+    if not isinstance(result, dict):
+        return {"type": type(result).__name__}
+    keys = (
+        "count", "total_count", "items_returned", "truncated", "has_more", "total",
+        "status", "error", "found", "registered", "updated", "approximate_match",
+        "category_fallback",
+    )
+    summary = {key: result.get(key) for key in keys if key in result}
+    if isinstance(result.get("items"), list):
+        summary["items_len"] = len(result["items"])
+    return _safe_tool_arguments(summary)
+
+
 def _format_brl(value) -> str:
     try:
         formatted = f"{Decimal(str(value)):,.2f}"
@@ -1175,6 +1212,7 @@ Quando o usuario pedir para procurar, escolher ou sugerir a categoria de uma des
 Para registrar dinheiro recebido, inclusive PIX, use preparar_receita. Se faltarem dados, chame preparar_receita novamente com a resposta do usuario. Nunca escolha uma conta de destino sem informacao suficiente.
 Se o usuario pedir ajuda para escolher uma categoria de receita, use consultar_categorias_receita. Para PIX, a categoria PIX pode ser inferida automaticamente quando existir; para outras receitas, confirme uma categoria valida antes de registrar.
 Para perguntas gerais sobre limites por categoria, use consultar_orcamentos. Para uma categoria especifica ou para simular um gasto dentro dela, use consultar_orcamento_categoria com area, categoria e planned_spending quando informado.
+Em consultas de despesas ou receitas com nome de estabelecimento ou descricao (ex.: "quanto gastei com DeepInfra"), use consultar_despesas/consultar_receitas com search e nao com category; use category apenas para categoria cadastrada. "Esse mes" usa por padrao a data da compra; use competence ou period_basis="competence" somente se o usuario pedir competencia ou fatura explicitamente.
 Quando o usuario estiver pensando em uma compra no cartao antes de realiza-la, pedir avaliacao de impacto ou perguntar se a compra cabe, use simular_compra_cartao. Nao use preparar_despesa, pois uma simulacao nunca registra gasto. A ferramenta pode inferir o unico cartao permitido e usa 1 parcela, data atual e horizonte de 6 meses como padrao. Se faltarem cartao ou categoria, chame a ferramenta com os dados conhecidos; ela devolvera somente o que ainda precisa ser perguntado. Reaproveite os dados dos turnos recentes quando o usuario responder. Diferencie limite disponivel de capacidade financeira e so pergunte sobre urgencia depois de apresentar os numeros.
 Para corrigir um lancamento ja registrado, use preparar_correcao_lancamento. Identifique o registro por descricao, valor, data e area usando a conversa, converta datas relativas e envie os campos new_ correspondentes. Para mover um gasto de credito entre faturas sem mudar a data da compra, envie new_invoice_month em YYYY-MM. A ferramenta consulta o banco, nunca trate o historico como prova de que o registro existe. A correcao usa confirmar_acao_pendente e nunca deve criar outro lancamento.
 Converta datas relativas como hoje, ontem e anteontem para YYYY-MM-DD usando a data atual e envie transaction_date na ferramenta de despesa.
@@ -1221,7 +1259,8 @@ Retorne SOMENTE JSON valido em um destes formatos:
         reply = str(decision.get("reply") or "Como posso ajudar com suas financas?")[:4000]
     elif decision.get("action") == "tool":
         tool_name = str(decision.get("tool") or "")
-        logger.debug("tool_call user_id=%s tool=%s arguments=%s", user.id, tool_name, decision.get("arguments") or {})
+        logger.info("tool_call user_id=%s tool=%s arguments=%s", user.id, tool_name,
+                    _safe_tool_arguments(decision.get("arguments") or {}))
         arguments = dict(decision.get("arguments") or {})
         if tool_name in ("preparar_pagamento_conta_fixa", "preparar_despesa", "preparar_abastecimento"):
             arguments["_hint"] = text  # "paguei gforce no c6 credito" resolve a forma sem depender do modelo
@@ -1233,7 +1272,8 @@ Retorne SOMENTE JSON valido em um destes formatos:
         except ToolError as exc:
             result = {"error": str(exc)}
             logger.warning("tool_error user_id=%s tool=%s error=%s", user.id, tool_name, exc)
-        logger.debug("tool_result user_id=%s tool=%s result=%s", user.id, tool_name, result)
+        logger.info("tool_result user_id=%s tool=%s summary=%s", user.id, tool_name,
+                    _tool_result_log_summary(result))
         if tool_name == "sugerir_categoria_despesa" and result.get("status") == "recommendation_unavailable":
             recommended_category = _ai_category_recommendation(token, model, result)
             if recommended_category:
@@ -1256,6 +1296,7 @@ Se houver category_options, mostre somente essas opcoes como subcategorias valid
 Se houver next_expense, informe que o item anterior foi concluido e apresente imediatamente o resumo ou a pergunta do proximo item da fila.
 Se houver budget_impact, informe quanto havia disponivel na categoria, quanto restara apos o gasto e alerte claramente se exceeds_budget for verdadeiro. O alerta nunca bloqueia o registro.
 Em consultas de despesas, use total e payment_breakdown e deixe claro que foram considerados todos os cartoes, credito, debito e contas permitidas.
+Em consultas de despesas ou receitas, verifique truncated, items_returned e total_count. Se truncated for verdadeiro, avise explicitamente que a lista retornada e parcial (mostrando items_returned de total_count) e nunca afirme que um lancamento "nao existe" ou "nao foi encontrado" com base nessa lista parcial. Se category_fallback estiver presente, informe que a categoria nao foi encontrada e que a busca foi refeita por descricao/observacoes. Se approximate_match for verdadeiro, avise que sao correspondencias aproximadas do termo buscado. Nunca conclua que algo nao existe quando a busca foi apenas por category e nao houve resultados; nesse caso diga que nao encontrou pela categoria e tente o nome por search.
 Valores monetarios devem usar R$ e formato brasileiro. Nao diga que alterou algo se updated/registered nao for verdadeiro."""
         if tool_name == "salvar_preferencia":
             synthesis_system += """
