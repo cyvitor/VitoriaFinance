@@ -789,3 +789,157 @@ def test_kokoro_tts_uses_portuguese_voice(monkeypatch):
     assert chat_media.synthesize_speech(None, "Olá, Vitória.") == (b"mp3-data", "audio/mpeg")
     assert captured["url"] == "https://api.deepinfra.com/v1/audio/speech"
     assert captured["json"]["voice"] == "pf_dora"
+
+def test_mobile_bootstrap_uses_earliest_open_month(client):
+    ids = create_account_fixture()
+    token = login(client)
+    today = date.today()
+    prev_year, prev_month = ((today.year * 12 + today.month - 2) // 12,
+                             (today.year * 12 + today.month - 2) % 12 + 1)
+    two_ago_year, two_ago_month = ((today.year * 12 + today.month - 3) // 12,
+                                   (today.year * 12 + today.month - 3) % 12 + 1)
+    with SessionLocal() as db:
+        db.add(AccountingPeriod(workspace_id=ids["workspace"], year=two_ago_year,
+                                month=two_ago_month, is_closed=True))
+        db.commit()
+    bootstrap = client.get("/api/v1/bootstrap", headers=auth(token)).json()
+    assert bootstrap["open_month"] == {"year": prev_year, "month": prev_month}
+
+
+def test_mobile_confirm_transaction_accepts_optional_edit_payload(client):
+    ids = create_account_fixture()
+    token = login(client)
+    today = date.today()
+    pending_ids = []
+    for description in ("Internet", "Luz"):
+        created = client.post("/api/v1/transactions", headers=auth(token), json={
+            "transaction_type": "expense", "description": description, "amount": "99.90",
+            "transaction_date": today.isoformat(), "status": "pending",
+            "person_id": ids["person"], "account_id": ids["account"],
+            "category_id": ids["category"],
+        })
+        assert created.status_code == 201, created.text
+        pending_ids.append(created.json()["id"])
+    tx_id, plain_id = pending_ids
+    # Conta de outra area e valor invalido sao recusados; o lancamento continua pendente.
+    wrong_account = client.post(f"/api/v1/transactions/{tx_id}/confirm", headers=auth(token), json={
+        "description": "Internet fibra", "amount": "109.90", "transaction_date": today.isoformat(),
+        "account_id": ids["other_account"], "category_id": ids["category"], "notes": "Reajuste",
+    })
+    assert wrong_account.status_code == 422
+    invalid_amount = client.post(f"/api/v1/transactions/{tx_id}/confirm", headers=auth(token), json={
+        "description": "Internet fibra", "amount": "0", "transaction_date": today.isoformat(),
+        "account_id": ids["account"], "category_id": ids["category"],
+    })
+    assert invalid_amount.status_code == 422
+    with SessionLocal() as db:
+        assert db.get(Transaction, tx_id).status == TransactionStatus.pending
+    edited = client.post(f"/api/v1/transactions/{tx_id}/confirm", headers=auth(token), json={
+        "description": "Internet fibra", "amount": "109.90", "transaction_date": today.isoformat(),
+        "account_id": ids["account"], "category_id": ids["category"], "notes": "Reajuste",
+    })
+    assert edited.status_code == 200, edited.text
+    with SessionLocal() as db:
+        tx = db.get(Transaction, tx_id)
+        assert tx.status == TransactionStatus.paid
+        assert tx.description == "Internet fibra" and tx.amount == Decimal("109.90")
+        assert tx.account_id == ids["account"] and tx.category_id == ids["category"]
+        assert tx.notes == "Reajuste"
+    # Sem corpo, mantem o comportamento anterior (confirma sem alterar os dados).
+    plain = client.post(f"/api/v1/transactions/{plain_id}/confirm", headers=auth(token))
+    assert plain.status_code == 200, plain.text
+    with SessionLocal() as db:
+        tx = db.get(Transaction, plain_id)
+        assert tx.status == TransactionStatus.paid and tx.description == "Luz"
+
+
+def test_mobile_patch_account_edits_fields_and_respects_area_access(client):
+    ids = create_account_fixture()
+    token = login(client)
+    response = client.patch(f"/api/v1/accounts/{ids['account']}", headers=auth(token), json={
+        "name": "Conta C6", "bank_name": "C6", "account_type": "savings",
+        "person_id": ids["other_person"], "is_active": False,
+    })
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["name"] == "Conta C6" and body["bank_name"] == "C6"
+    assert body["account_type"] == "savings" and body["person_id"] == ids["other_person"]
+    assert body["is_active"] is False
+    with SessionLocal() as db:
+        account = db.get(Account, ids["account"])
+        assert account.name == "Conta C6" and account.is_active is False
+    assert client.patch("/api/v1/accounts/999999", headers=auth(token), json={"name": "X"}).status_code == 404
+    assert client.patch(f"/api/v1/accounts/{ids['account']}", headers=auth(token), json={
+        "name": "   "}).status_code == 422
+
+
+def test_mobile_patch_account_requires_write_access(client):
+    ids = create_account_fixture(role=AccountRole.member, read_only=True)
+    token = login(client)
+    response = client.patch(f"/api/v1/accounts/{ids['account']}", headers=auth(token), json={"name": "Sem permissao"})
+    assert response.status_code == 403
+
+
+def test_mobile_patch_financing_updates_installments_and_recurrence(client):
+    ids = create_account_fixture()
+    token = login(client)
+    created = client.post("/api/v1/financings", headers=auth(token), json={
+        "description": "Carro", "person_id": ids["person"], "paid_installments": 5,
+        "total_installments": 12, "installment_amount": "500.00",
+    })
+    assert created.status_code == 201, created.text
+    financing_id = created.json()["id"]
+    with SessionLocal() as db:
+        from app.models import Financing, RecurrenceRule
+        financing = db.get(Financing, financing_id)
+        rule_id = financing.recurrence_rule_id
+    updated = client.patch(f"/api/v1/financings/{financing_id}", headers=auth(token), json={
+        "description": "Carro novo", "paid_installments": 9, "total_installments": 12,
+        "installment_amount": "550.00", "notes": "Contrato revisado",
+    })
+    assert updated.status_code == 200, updated.text
+    body = updated.json()
+    assert body["paid_installments"] == 9 and body["total_installments"] == 12
+    assert body["status"] == "active"
+    with SessionLocal() as db:
+        from app.models import Financing, RecurrenceRule
+        financing = db.get(Financing, financing_id)
+        rule = db.get(RecurrenceRule, rule_id)
+        assert financing.description == "Carro novo" and financing.installment_amount == Decimal("550.00")
+        assert rule.description == "Carro novo - parcela 10/12" and rule.amount == Decimal("550.00")
+        assert rule.is_active is True and rule.notes == "Contrato revisado"
+    invalid = client.patch(f"/api/v1/financings/{financing_id}", headers=auth(token), json={
+        "paid_installments": 13, "total_installments": 12})
+    assert invalid.status_code == 422
+    zero_total = client.patch(f"/api/v1/financings/{financing_id}", headers=auth(token), json={
+        "total_installments": 0})
+    assert zero_total.status_code == 422
+    with SessionLocal() as db:
+        from app.models import Financing
+        financing = db.get(Financing, financing_id)
+        assert financing.paid_installments == 9 and financing.total_installments == 12
+    paid = client.patch(f"/api/v1/financings/{financing_id}", headers=auth(token), json={
+        "paid_installments": 12, "total_installments": 12})
+    assert paid.status_code == 200 and paid.json()["status"] == "paid"
+    with SessionLocal() as db:
+        from app.models import Financing, RecurrenceRule
+        assert db.get(Financing, financing_id).status == "paid"
+        assert db.get(RecurrenceRule, rule_id).is_active is False
+
+
+def test_mobile_card_create_uses_selected_writable_area_and_blocks_read_only(client):
+    ids = create_account_fixture(role=AccountRole.member, read_only=True)
+    with SessionLocal() as db:
+        user = db.query(User).filter_by(username="mobile-user").one()
+        db.add(UserPersonAccess(user_id=user.id, person_id=ids["other_person"],
+                                access_level=AreaAccessLevel.write))
+        db.commit()
+    token = login(client)
+    payload = {"name": "Cartao", "brand": "Visa", "credit_limit": "1000.00",
+               "closing_day": 5, "due_day": 12, "color": "#111111"}
+    blocked = client.post("/api/v1/cards", headers=auth(token), json={**payload, "account_id": ids["account"]})
+    assert blocked.status_code == 403
+    created = client.post("/api/v1/cards", headers=auth(token), json={**payload, "account_id": ids["other_account"]})
+    assert created.status_code == 201, created.text
+    assert created.json()["account_id"] == ids["other_account"]
+

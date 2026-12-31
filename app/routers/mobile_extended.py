@@ -4,7 +4,7 @@ import threading
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Header, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, Header, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -26,7 +26,6 @@ from app.routers.api import (
 from app.services.chat_history import model_window
 from app.services.card_billing import card_invoice_is_closed, card_purchase_competence
 from app.services.monthly_projection import monthly_budget_positions
-from app.services.accounting_periods import current_open_month
 from app.services import ai_queue
 from app.services.telegram_ai import AIServiceDown
 from app.services.chat_media import (IMAGE_TRANSCRIPT_PREFIX, MAX_MEDIA_BYTES, MediaProcessingError, MediaServiceDown,
@@ -194,6 +193,41 @@ class CardExpenseUpdatePayload(BaseModel):
     transaction_date: date
     invoice_year: int | None = Field(default=None, ge=2000, le=2200)
     invoice_month: int | None = Field(default=None, ge=1, le=12)
+
+
+class TransactionConfirmPayload(BaseModel):
+    description: str | None = Field(default=None, max_length=180)
+    amount: Decimal | None = Field(default=None, max_digits=14, decimal_places=2)
+    transaction_date: date | None = None
+    account_id: int | None = None
+    category_id: int | None = None
+    notes: str | None = Field(default=None, max_length=4000)
+
+
+class AccountUpdatePayload(BaseModel):
+    name: str | None = Field(default=None, max_length=120)
+    bank_name: str | None = Field(default=None, max_length=120)
+    account_type: AccountType | None = None
+    person_id: int | None = None
+    is_active: bool | None = None
+
+
+class FinancingUpdatePayload(BaseModel):
+    description: str | None = Field(default=None, max_length=180)
+    contract_type: str | None = Field(default=None, pattern=r"^(financing|negotiated_debt|personal_loan)$")
+    person_id: int | None = None
+    total_installments: int | None = Field(default=None, ge=1)
+    paid_installments: int | None = Field(default=None, ge=0)
+    installment_amount: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=2)
+    financed_amount: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
+    outstanding_balance: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
+    nominal_interest_rate: Decimal | None = Field(default=None, ge=0, max_digits=7, decimal_places=4)
+    institution: str | None = Field(default=None, max_length=120)
+    account_id: int | None = None
+    category_id: int | None = None
+    due_day: int | None = Field(default=None, ge=1, le=31)
+    start_date: date | None = None
+    notes: str | None = Field(default=None, max_length=4000)
 
 
 def _recurrence_json(rule: RecurrenceRule) -> dict:
@@ -401,7 +435,8 @@ def future_transactions(area_id: int | None = None, context=Depends(_mobile_cont
 
 
 @router.post("/transactions/{transaction_id}/confirm")
-def confirm_transaction(transaction_id: int, context=Depends(_mobile_context)):
+def confirm_transaction(transaction_id: int, payload: TransactionConfirmPayload | None = Body(default=None),
+                        context=Depends(_mobile_context)):
     user, _, db = context
     workspace_id = _workspace_id(db, user)
     item = db.scalar(select(Transaction).where(Transaction.id == transaction_id,
@@ -409,6 +444,30 @@ def confirm_transaction(transaction_id: int, context=Depends(_mobile_context)):
     if not item:
         raise HTTPException(404, "Lançamento pendente não encontrado")
     _require_area(user, workspace_id, db, item.person_id, write=True)
+    if payload is not None:
+        description = (payload.description or "").strip()
+        if not description or payload.amount is None or payload.amount <= 0 or payload.transaction_date is None:
+            raise HTTPException(422, "Informe descrição, valor e data válidos.")
+        account = None
+        if payload.account_id is not None:
+            account = db.scalar(select(Account).where(
+                Account.id == payload.account_id, Account.workspace_id == workspace_id,
+                Account.is_active.is_(True),
+            ))
+            if not account or (item.person_id and account.person_id != item.person_id):
+                raise HTTPException(422, "Selecione uma fonte pagadora da mesma área financeira.")
+            _require_area(user, workspace_id, db, account.person_id, write=True)
+        if payload.category_id is not None and not db.scalar(select(Category.id).where(
+            Category.id == payload.category_id, Category.workspace_id == workspace_id,
+            Category.kind == item.transaction_type,
+        )):
+            raise HTTPException(422, "Selecione uma categoria válida para o lançamento.")
+        item.description = description
+        item.amount = payload.amount
+        item.transaction_date = payload.transaction_date
+        item.account_id = account.id if account else None
+        item.category_id = payload.category_id
+        item.notes = (payload.notes or "").strip() or None
     year, month = item.competence_year or item.transaction_date.year, item.competence_month or item.transaction_date.month
     while db.scalar(select(AccountingPeriod.id).where(AccountingPeriod.workspace_id == workspace_id,
         AccountingPeriod.year == year, AccountingPeriod.month == month, AccountingPeriod.is_closed.is_(True))):
@@ -558,6 +617,38 @@ def create_account(payload: AccountPayload, context=Depends(_mobile_context)):
     return {"id": item.id, "name": item.name, "bank_name": item.bank_name,
         "account_type": item.account_type.value, "person_id": item.person_id,
         "initial_balance": _money(item.initial_balance), "color": item.color}
+
+
+@router.patch("/accounts/{account_id}")
+def update_account(account_id: int, payload: AccountUpdatePayload, context=Depends(_mobile_context)):
+    user, _, db = context
+    workspace_id = _workspace_id(db, user)
+    item = db.scalar(select(Account).where(Account.id == account_id, Account.workspace_id == workspace_id))
+    if not item:
+        raise HTTPException(404, "Conta não encontrada")
+    if item.person_id:
+        _require_area(user, workspace_id, db, item.person_id, write=True)
+    fields = payload.model_fields_set
+    if "person_id" in fields and payload.person_id is not None:
+        _require_area(user, workspace_id, db, payload.person_id, write=True)
+        item.person_id = payload.person_id
+    if "name" in fields and payload.name is not None:
+        name = payload.name.strip()
+        if not name:
+            raise HTTPException(422, "Informe o nome da conta.")
+        item.name = name
+    if "bank_name" in fields and payload.bank_name is not None:
+        item.bank_name = payload.bank_name.strip()
+    if "account_type" in fields and payload.account_type is not None:
+        item.account_type = payload.account_type
+    if "is_active" in fields and payload.is_active is not None:
+        item.is_active = payload.is_active
+    db.commit()
+    db.refresh(item)
+    return {"id": item.id, "name": item.name, "bank_name": item.bank_name,
+        "account_type": item.account_type.value, "person_id": item.person_id,
+        "initial_balance": _money(item.initial_balance), "color": item.color,
+        "is_active": item.is_active}
 
 
 @router.post("/categories", status_code=status.HTTP_201_CREATED)
@@ -778,6 +869,84 @@ def create_financing(payload: FinancingPayload, context=Depends(_mobile_context)
     db.commit()
     db.refresh(item)
     return {"id": item.id, "description": item.description, "status": item.status,
+        "recurrence_rule_id": item.recurrence_rule_id}
+
+
+@router.patch("/financings/{financing_id}")
+def update_financing(financing_id: int, payload: FinancingUpdatePayload, context=Depends(_mobile_context)):
+    user, _, db = context
+    workspace_id = _workspace_id(db, user)
+    item = db.scalar(select(Financing).where(Financing.id == financing_id,
+        Financing.workspace_id == workspace_id))
+    if not item:
+        raise HTTPException(404)
+    _require_area(user, workspace_id, db, item.person_id, write=True)
+    fields = payload.model_fields_set
+    person_id = payload.person_id if "person_id" in fields and payload.person_id is not None else item.person_id
+    _require_area(user, workspace_id, db, person_id, write=True)
+    description = payload.description.strip() if "description" in fields and payload.description is not None else item.description
+    if not description:
+        raise HTTPException(422, "Informe a descrição do financiamento.")
+    total = payload.total_installments if "total_installments" in fields and payload.total_installments is not None else item.total_installments
+    paid = payload.paid_installments if "paid_installments" in fields and payload.paid_installments is not None else item.paid_installments
+    if total is None or total < 1 or paid is None or paid < 0 or paid > total:
+        raise HTTPException(422, "Confira as parcelas: pagas deve ficar entre 0 e o total.")
+    rule = db.get(RecurrenceRule, item.recurrence_rule_id) if item.recurrence_rule_id else None
+    if "account_id" in fields and payload.account_id is not None:
+        account = _account(db, user, workspace_id, payload.account_id, write=True)
+        if account and account.person_id != person_id:
+            raise HTTPException(403, "A conta deve pertencer à área financeira do contrato")
+        account_value = account.id if account else None
+    else:
+        account_value = rule.account_id if rule else None
+    if "category_id" in fields and payload.category_id is not None:
+        category = db.scalar(select(Category).where(Category.id == payload.category_id,
+            Category.workspace_id == workspace_id, Category.kind == TransactionType.expense))
+        if not category:
+            raise HTTPException(422, "Categoria de despesa inválida")
+        category_value = category.id
+    else:
+        category_value = rule.category_id if rule else None
+    item.description = description
+    item.person_id = person_id
+    item.total_installments, item.paid_installments = total, paid
+    if "contract_type" in fields and payload.contract_type is not None:
+        item.contract_type = payload.contract_type
+    if "installment_amount" in fields and payload.installment_amount is not None:
+        item.installment_amount = payload.installment_amount
+    if "financed_amount" in fields:
+        item.financed_amount = payload.financed_amount
+    if "outstanding_balance" in fields:
+        item.outstanding_balance = payload.outstanding_balance
+    if "nominal_interest_rate" in fields:
+        item.nominal_interest_rate = payload.nominal_interest_rate
+    if "institution" in fields:
+        item.institution = (payload.institution or "").strip() or None
+    if "due_day" in fields:
+        item.due_day = payload.due_day
+    if "start_date" in fields:
+        item.start_date = payload.start_date
+    if "notes" in fields:
+        item.notes = (payload.notes or "").strip() or None
+    if rule:
+        rule.person_id = person_id
+        if "account_id" in fields:
+            rule.account_id = account_value
+        if "category_id" in fields:
+            rule.category_id = category_value
+        rule.notes = item.notes
+        rule.description = f"{item.description} - parcela {min(item.paid_installments + 1, item.total_installments)}/{item.total_installments}"
+        if "installment_amount" in fields and payload.installment_amount is not None:
+            rule.amount = payload.installment_amount
+    if item.status in ("active", "paid"):
+        item.status = "paid" if item.paid_installments >= item.total_installments else "active"
+        if rule:
+            rule.is_active = item.status == "active"
+    db.commit()
+    db.refresh(item)
+    return {"id": item.id, "description": item.description, "person_id": item.person_id,
+        "paid_installments": item.paid_installments, "total_installments": item.total_installments,
+        "installment_amount": _money(item.installment_amount), "status": item.status,
         "recurrence_rule_id": item.recurrence_rule_id}
 
 

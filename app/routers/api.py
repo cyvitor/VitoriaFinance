@@ -21,7 +21,7 @@ from app.models import (
 from app.security import verify_password
 from app.services.card_billing import card_purchase_competence
 from app.services.monthly_projection import monthly_budget_positions, projection_budget_remaining
-from app.services.accounting_periods import current_open_month
+from app.services.accounting_periods import earliest_open_month
 
 router = APIRouter(prefix="/api/v1", tags=["mobile-api"])
 bearer = HTTPBearer(auto_error=False)
@@ -286,7 +286,7 @@ def bootstrap(area_id: int | None = None, context=Depends(_mobile_context)):
     )).all()
     writable = writable_person_ids(user, db)
     writable_ids = allowed if writable is None else set(writable)
-    open_year, open_month = current_open_month(db, workspace_id)
+    open_year, open_month = earliest_open_month(db, workspace_id)
     return {
         "user": _user_json(user, db), "selected_area_id": selected,
         "open_month": {"year": open_year, "month": open_month},
