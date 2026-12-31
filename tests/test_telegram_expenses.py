@@ -297,7 +297,7 @@ def test_invalid_structured_response_has_specific_message(monkeypatch):
         assert "DeepInfra" not in response
 
 
-def test_inferred_category_wins_over_ambiguous_parent_sent_by_the_model():
+def test_ambiguous_parent_sent_by_the_model_keeps_inferred_category_and_lists_options():
     with SessionLocal() as db:
         user = setup_linked_user(db)
         context = build_user_access_context(db, user)
@@ -307,6 +307,8 @@ def test_inferred_category_wins_over_ambiguous_parent_sent_by_the_model():
         db.add(account)
         db.flush()
         db.add_all([
+            Category(workspace_id=person.workspace_id, name="Padaria", parent_name="Alimentacao",
+                     kind=TransactionType.expense),
             Category(workspace_id=person.workspace_id, name="Medicamentos", parent_name="Saude",
                      kind=TransactionType.expense),
             Card(workspace_id=person.workspace_id, account_id=account.id, name="C6", closing_day=5, due_day=10),
@@ -316,11 +318,16 @@ def test_inferred_category_wins_over_ambiguous_parent_sent_by_the_model():
             "amount": 55.66, "description": "Pague Menos", "category": "Alimentacao",
             "payment_method": "credit", "card": "C6",
         })
-        assert result["status"] == "awaiting_confirmation"
-        assert result["category_options"] == []
-        assert result["missing_fields"] == []
+        assert result["status"] == "missing_information"
+        assert result["missing_fields"] == ["subcategoria"]
+        assert set(result["category_options"]) == {
+            "Alimentacao > Mercado", "Alimentacao > Padaria",
+        }
         assert "Categoria: Saude > Medicamentos" in result["summary"]
         assert "Cartao: C6" in result["summary"]
+        updated = execute_tool(db, context, "atualizar_despesa", {"category": "Padaria"})
+        assert updated["status"] == "awaiting_confirmation"
+        assert "Categoria: Alimentacao > Padaria" in updated["summary"]
 
 
 def test_telegram_card_query_uses_only_the_principal_writable_area():

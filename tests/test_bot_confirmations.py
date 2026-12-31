@@ -132,7 +132,7 @@ def test_income_confirmation_has_buttons_and_is_idempotent(monkeypatch):
 def test_text_sim_still_confirms_after_buttons(monkeypatch):
     llm(monkeypatch, {"action": "tool", "tool": "preparar_despesa",
                       "arguments": {"description": "Padaria", "amount": 12, "account": "Caixa",
-                                    "payment_method": "débito", "category": "Alimentação"}})
+                                    "payment_method": "débito"}})
     with SessionLocal() as db:
         user, _ = seed_youtube(db)
         reply = handle_message(db, message("comprei pão 12 caixa debito"))

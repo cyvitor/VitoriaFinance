@@ -20,7 +20,7 @@ from app.services import fixed_bills, fuel_followup
 from app.services import conversation_crud
 from app.services.telegram_expenses import (
     ExpenseInput, cancel_expense_draft, confirm_expense_draft, create_expense_draft,
-    finish_processing_queue_item, format_draft, get_active_draft,
+    draft_category_options, finish_processing_queue_item, format_draft, get_active_draft,
     pop_next_queued_expense, queued_expense_count,
     replace_expense_queue, suggest_expense_category, update_expense_draft,
 )
@@ -1377,6 +1377,34 @@ def _draft_budget_impact(db: Session, context: UserAccessContext, draft) -> dict
     }
 
 
+def _category_one_time_flag(value):
+    if isinstance(value, str):
+        return value.strip().casefold() in ("true", "1", "sim", "yes")
+    return bool(value)
+
+
+def _category_label(category: Category) -> str:
+    return f"{category.parent_name} > {category.name}" if category.parent_name else category.name
+
+
+def _summary_with_category_notes(summary: str, draft) -> str:
+    notice = getattr(draft, "_category_notice", None)
+    notes = []
+    if notice:
+        if notice.get("type") == "guessed":
+            notes.append(f"Entendi como {notice['category']}. Se não for essa, diga a categoria certa.")
+        elif notice.get("type") == "kept":
+            notes.append(f"Não encontrei categoria parecida com '{notice['text']}'; "
+                         f"mantive {notice['current']}.")
+    if draft.one_time_category:
+        notes.append("Categoria só para este gasto (não altera o que aprendi).")
+    if notes and "\n\nPosso registrar?" in summary:
+        summary = summary.replace(
+            "\n\nPosso registrar?", "\n\n" + "\n".join(notes) + "\n\nPosso registrar?", 1,
+        )
+    return summary
+
+
 def prepare_expense(db: Session, context: UserAccessContext, args: dict) -> dict:
     if not context.can_write:
         raise ToolError("Usuario sem permissao para registrar despesas")
@@ -1403,19 +1431,26 @@ def prepare_expense(db: Session, context: UserAccessContext, args: dict) -> dict
     missing = []
     category_options = []
     transaction_date = _date(args.get("transaction_date"), date.today()) if args.get("transaction_date") else None
-    if any(args.get(field) for field in ("category", "payment_method", "card", "transaction_date")):
+    category_one_time = (args.get("category_one_time") if "category_one_time" in args
+                         and args.get("category_one_time") is not None else None)
+    if category_one_time is not None:
+        category_one_time = _category_one_time_flag(category_one_time)
+    if any(args.get(field) for field in ("category", "payment_method", "card", "transaction_date")) or (
+        "category_one_time" in args and args.get("category_one_time") is not None
+    ) or args.get("category_option") not in (None, ""):
         draft, missing, category_options = update_expense_draft(
-            db, user, category=args.get("category"), payment_method=args.get("payment_method"),
+            db, user, category=args.get("category"), category_one_time=category_one_time,
+            category_option=args.get("category_option"),
+            payment_method=args.get("payment_method"),
             card=args.get("card"), transaction_date=transaction_date,
         )
-    if draft and draft.category_id and any(item in ("subcategoria", "categoria valida") for item in missing):
-        missing = [item for item in missing if item not in ("subcategoria", "categoria valida")]
-        category_options = []
     complete = not missing
     summary = format_draft(
         draft, _draft_budget_impact(db, context, draft) if complete else None,
         ask_category=complete and not draft.category_id,
     )
+    if complete:
+        summary = _summary_with_category_notes(summary, draft)
     extra = {}
     if draft and fuel_followup.is_fuel(draft.description, draft.category):
         details = fuel_followup.merge_details(args, args.get("_hint"))
@@ -1470,6 +1505,13 @@ def _advance_expense_queue(db: Session, context: UserAccessContext) -> dict | No
 def confirm_expense(db: Session, context: UserAccessContext, args: dict) -> dict:
     user = db.get(User, context.user_id)
     draft = get_active_draft(db, user.id)
+    if draft and draft.category_request:
+        options = [] if (draft.category_attempts or 0) >= 2 else [
+            _category_label(category) for category in draft_category_options(db, draft)
+        ]
+        return {"status": "missing_information",
+                "missing_fields": ["subcategoria" if options else "categoria valida"],
+                "category_options": options, "summary": format_draft(draft)}
     if draft and draft.payment_method == "Crédito" and not draft.card_id:
         return {"status": "missing_information", "missing_fields": ["cartao"],
                 "summary": format_draft(draft)}
@@ -1510,8 +1552,13 @@ def update_expense(db: Session, context: UserAccessContext, args: dict) -> dict:
     user = db.get(User, context.user_id)
     transaction_date = _date(args.get("transaction_date"), date.today()) if args.get("transaction_date") else None
     person = _resolve_person(db, context, args.get("area")) if args.get("area") else None
+    category_one_time = (args.get("category_one_time") if "category_one_time" in args
+                         and args.get("category_one_time") is not None else None)
+    if category_one_time is not None:
+        category_one_time = _category_one_time_flag(category_one_time)
     draft, missing, category_options = update_expense_draft(
         db, user, description=args.get("description"), category=args.get("category"),
+        category_one_time=category_one_time, category_option=args.get("category_option"),
         payment_method=args.get("payment_method"),
         card=args.get("card"), transaction_date=transaction_date, person=person,
     )
@@ -1519,11 +1566,13 @@ def update_expense(db: Session, context: UserAccessContext, args: dict) -> dict:
         raise ToolError("Nao ha despesa aguardando confirmacao")
     complete = not missing
     impact = _draft_budget_impact(db, context, draft)
+    summary = format_draft(draft, impact if complete else None,
+                           ask_category=complete and not draft.category_id)
+    if complete:
+        summary = _summary_with_category_notes(summary, draft)
     return {"status": "missing_information" if missing else "awaiting_confirmation",
             "missing_fields": missing, "category_options": category_options,
-            "summary": format_draft(draft, impact if complete else None,
-                                    ask_category=complete and not draft.category_id),
-            "budget_impact": impact}
+            "summary": summary, "budget_impact": impact}
 
 
 def recommend_expense_category(db: Session, context: UserAccessContext, args: dict) -> dict:

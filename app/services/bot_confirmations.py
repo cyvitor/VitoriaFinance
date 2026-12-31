@@ -127,6 +127,10 @@ def confirm_keyboard(kind: str, item_id: int) -> list[list[dict]]:
              {"text": "❌ Cancelar", "callback_data": f"ok:x:{kind}:{item_id}"}]]
 
 
+def cancel_keyboard(kind: str, item_id: int) -> list[list[dict]]:
+    return [[{"text": "❌ Cancelar", "callback_data": f"ok:x:{kind}:{item_id}"}]]
+
+
 def _active_draft(db: Session, user_id: int):
     from app.services.telegram_expenses import get_active_draft
     return get_active_draft(db, user_id)
@@ -145,10 +149,16 @@ EXPENSE_TOOLS = {"preparar_despesa", "preparar_despesas", "atualizar_despesa", "
 
 def keyboard_after_tool(db: Session, user_id: int, tool: str, result: dict) -> list[list[dict]] | None:
     """Botoes Confirmar/Cancelar quando o resultado da ferramenta deixa algo aguardando confirmacao."""
-    if result.get("fixed_bill") or result.get("keyboard"):
+    if result.get("fixed_bill"):
         return result.get("keyboard")
     if "error" in result:
         return None
+    if tool in EXPENSE_TOOLS:
+        draft = _active_draft(db, user_id)
+        if draft and draft.category_request:
+            return cancel_keyboard("d", draft.id)
+    if result.get("keyboard"):
+        return result.get("keyboard")
     if result.get("fuel_followup") and result.get("fuel_action_id"):
         from app.services import fuel_followup
         prefilled = result.get("fuel_prefilled")
@@ -209,6 +219,8 @@ def keyboard_for_pending(db: Session, user_id: int) -> list[list[dict]] | None:
     """Botoes de confirmacao genericos para rascunho de despesa ou acao pendente."""
     draft = _active_draft(db, user_id)
     if draft:
+        if draft.category_request:
+            return cancel_keyboard("d", draft.id)
         return confirm_keyboard("d", draft.id)
     action = _awaiting_action(db, user_id)
     if action and action.status == "awaiting_confirmation" and action.action_type not in (

@@ -15,12 +15,8 @@ from app.security import hash_password
 from app.services.access_context import build_user_access_context
 from app.services.financial_tools import ToolError, execute_tool
 from app.services.telegram_agent import (
-    _ai_category_recommendation, _enforce_balance_intent, _enforce_category_recommendation_intent,
-    _enforce_expense_reference_date, _enforce_pending_confirmation_intent,
-    _enforce_pending_description_intent, _enforce_pending_expense_intent,
-    _expense_tool_reply, _select_decision, receipt_prompt,
-    _enforce_spending_feasibility_intent, _enforce_transaction_period_intent,
-    _fallback_tool_reply, _looks_like_multiple_expenses, run_financial_agent,
+    _ai_category_recommendation, _expense_tool_reply, _select_decision, receipt_prompt,
+    _fallback_tool_reply, run_financial_agent,
 )
 from app.services.telegram_ai import AIUnavailableError
 from app.services.user_memory import relevant_memories
@@ -350,45 +346,6 @@ def test_free_balance_tool_simulates_planned_spending():
         assert after_close["card_context"]["next_competence_commitment"] == "100.00"
 
 
-def test_credit_spending_and_month_close_are_forced_to_projection():
-    first = _enforce_balance_intent(
-        "Posso gastar 150 no crédito?", [],
-        {"action": "tool", "tool": "consultar_saldo_livre", "arguments": {"planned_spending": 150}},
-    )
-    assert first == {"action": "tool", "tool": "consultar_saldo_livre", "arguments": {
-        "planned_spending": 150.0, "payment_method": "credit",
-    }}
-
-    history = [
-        {"role": "user", "content": "Posso gastar 150 no crédito?"},
-        {"role": "assistant", "content": "Resposta anterior"},
-    ]
-    follow_up = _enforce_balance_intent(
-        "E no cartão de crédito? Consigo fechar o mês?", history,
-        {"action": "tool", "tool": "consultar_cartoes", "arguments": {"area": "Vitor"}},
-    )
-    assert follow_up["tool"] == "consultar_saldo_livre"
-    assert follow_up["arguments"] == {
-        "area": "Vitor", "payment_method": "credit", "planned_spending": 150.0,
-    }
-
-    card_list = _enforce_balance_intent(
-        "Quais cartões eu tenho?", [],
-        {"action": "tool", "tool": "consultar_cartoes", "arguments": {}},
-    )
-    assert card_list["tool"] == "consultar_cartoes"
-
-
-def test_going_out_question_uses_full_financial_projection_without_inventing_amount():
-    decision = _enforce_spending_feasibility_intent(
-        "Como está meu mês financeiro? Sextou amanhã, posso sair pra tomar uma?",
-        [{"role": "user", "content": "Ontem gastei 80 no mercado"}],
-        {"action": "tool", "tool": "consultar_resumo_mensal",
-         "arguments": {"start_date": "2026-08-01", "end_date": "2026-08-31"}},
-    )
-    assert decision == {"action": "tool", "tool": "consultar_saldo_livre", "arguments": {}}
-
-
 def test_balance_fallback_answers_query_instead_of_returning_format_error():
     reply = _fallback_tool_reply("consultar_saldo_livre", {
         "current_balance": "500.00", "free_balance": "120.00",
@@ -438,7 +395,6 @@ def _agent_settings(db):
 
 def test_receipt_prompt_is_a_single_expense_and_must_use_a_tool(monkeypatch):
     prompt = receipt_prompt("Mercado Bom Preco, R$ 60,58, 05/11/2026, 2 itens e total R$ 60,58")
-    assert _looks_like_multiple_expenses(prompt) is False  # causa do "nao consegui organizar" no comprovante
     draft = json.dumps({"action": "tool", "tool": "preparar_despesa", "arguments": {"amount": 60.58, "description": "Mercado"}})
     only_text = json.dumps({"action": "respond", "reply": "Confirme este gasto: ..."})
     replies = iter([only_text, draft])
@@ -531,75 +487,6 @@ def test_buttons_only_for_a_real_pending_action_not_for_a_simple_greeting(monkey
         assert flagged.keyboard and flagged.keyboard[0][0]["callback_data"].startswith("ok:c:a:")
 
 
-def test_category_reply_updates_existing_expense_instead_of_recreating_it():
-    decision = {"action": "tool", "tool": "preparar_despesa", "arguments": {
-        "amount": 57, "description": "GameStation", "category": "Jogos",
-    }}
-    corrected = _enforce_pending_expense_intent("Jogos", True, decision)
-    assert corrected["tool"] == "atualizar_despesa"
-    assert corrected["arguments"]["category"] == "Jogos"
-
-
-def test_explicit_pending_description_is_kept_with_category_update():
-    corrected = _enforce_pending_description_intent(
-        "Colocar na descrição: uber tia, categoria uber", True,
-        {"action": "tool", "tool": "atualizar_despesa", "arguments": {"category": "Uber"}},
-    )
-    assert corrected == {
-        "action": "tool", "tool": "atualizar_despesa",
-        "arguments": {"category": "Uber", "description": "uber tia"},
-    }
-
-
-def test_category_help_and_message_date_are_enforced_without_model_guessing():
-    recommendation = _enforce_category_recommendation_intent(
-        "procure a categoria que mais se encaixa", True, {"action": "undecided"},
-    )
-    assert recommendation["tool"] == "sugerir_categoria_despesa"
-    dated = _enforce_expense_reference_date({
-        "action": "tool", "tool": "preparar_despesa",
-        "arguments": {"amount": 101.40, "description": "Hiperideal"},
-    }, date(2026, 7, 31))
-    assert dated["arguments"]["transaction_date"] == "2026-07-31"
-
-
-def test_model_cannot_reuse_old_date_when_expense_message_has_no_date():
-    dated = _enforce_expense_reference_date({
-        "action": "tool", "tool": "preparar_despesa",
-        "arguments": {
-            "amount": 105.07, "description": "Openia", "transaction_date": "2026-08-21",
-        },
-    }, date(2026, 8, 26), "105,07 openia")
-    assert dated["arguments"]["transaction_date"] == "2026-08-26"
-
-
-def test_explicit_expense_date_is_resolved_from_current_telegram_message():
-    yesterday = _enforce_expense_reference_date({
-        "action": "tool", "tool": "preparar_despesa",
-        "arguments": {"amount": 64.94, "description": "Hiperideal", "transaction_date": "2026-08-21"},
-    }, date(2026, 8, 27), "64,94 hiperideal ontem")
-    assert yesterday["arguments"]["transaction_date"] == "2026-08-26"
-
-    absolute = _enforce_expense_reference_date({
-        "action": "tool", "tool": "preparar_despesa",
-        "arguments": {"amount": 64.94, "description": "Hiperideal"},
-    }, date(2026, 8, 27), "64,94 hiperideal no dia 24/08")
-    assert absolute["arguments"]["transaction_date"] == "2026-08-24"
-
-
-def test_batch_without_dates_forces_message_date_for_every_expense():
-    dated = _enforce_expense_reference_date({
-        "action": "tool", "tool": "preparar_despesas",
-        "arguments": {"expenses": [
-            {"amount": 10, "description": "Primeiro", "transaction_date": "2026-08-21"},
-            {"amount": 20, "description": "Segundo", "transaction_date": "2026-08-20"},
-        ]},
-    }, date(2026, 8, 27), "10 no primeiro e 20 no segundo")
-    assert [item["transaction_date"] for item in dated["arguments"]["expenses"]] == [
-        "2026-08-27", "2026-08-27",
-    ]
-
-
 def test_ai_category_recommendation_is_restricted_to_valid_options(monkeypatch):
     monkeypatch.setattr("app.services.telegram_agent._complete", lambda *args, **kwargs: json.dumps({
         "category": "Alimentação > Delivery", "confidence": 0.91,
@@ -618,12 +505,6 @@ def test_ai_category_recommendation_is_restricted_to_valid_options(monkeypatch):
     }) is None
 
 
-def test_multiple_expenses_are_detected_without_confusing_dates_or_card_name():
-    text = "gastei 96,02 no hiperideal ontem, e 8 no afemaria hj, os dois no credito c6"
-    assert _looks_like_multiple_expenses(text) is True
-    assert _looks_like_multiple_expenses("gastei 57 no C6 em 22/07/2026") is False
-
-
 def test_expense_replies_always_identify_pending_and_next_item():
     missing = _expense_tool_reply("atualizar_despesa", {
         "status": "missing_information", "missing_fields": ["subcategoria"],
@@ -638,17 +519,6 @@ def test_expense_replies_always_identify_pending_and_next_item():
         "next_expense": {"summary": "Descricao: Fraumed\nValor: R$ 4,99"},
     }, "resposta incompleta")
     assert "Drogasil" in advanced and "Fraumed" in advanced
-
-
-def test_pending_expense_confirmation_does_not_recreate_batch_from_history():
-    batch_decision = {"action": "tool", "tool": "preparar_despesas", "arguments": {
-        "expenses": [{"amount": 13.43}, {"amount": 29.90}],
-    }}
-    assert _enforce_pending_confirmation_intent("yes", True, batch_decision)["tool"] == "confirmar_despesa"
-    assert _enforce_pending_confirmation_intent("pode", True, batch_decision)["tool"] == "confirmar_despesa"
-    assert _enforce_pending_confirmation_intent(
-        "não, já foi registrado", True, batch_decision
-    )["tool"] == "cancelar_despesa"
 
 
 def test_today_expense_query_includes_credit_debit_and_accounts():
@@ -686,13 +556,6 @@ def test_today_expense_query_includes_credit_debit_and_accounts():
             "cartao_credito", "cartao_debito", "conta",
         }
         assert result["coverage"]["statuses"].startswith("lançamentos pagos e pendentes")
-
-    decision = _enforce_transaction_period_intent("quanto gastei hj?", {
-        "action": "tool", "tool": "consultar_despesas", "arguments": {},
-    })
-    assert decision["arguments"] == {
-        "start_date": date.today().isoformat(), "end_date": date.today().isoformat(),
-    }
 
 
 def test_agent_retries_plain_text_and_forces_financial_tool(monkeypatch):

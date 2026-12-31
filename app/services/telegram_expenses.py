@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from difflib import SequenceMatcher
 import json
 import re
 import unicodedata
@@ -88,6 +89,7 @@ def _infer_category(
         Transaction.transaction_type == TransactionType.expense,
         Transaction.status != TransactionStatus.cancelled,
         Transaction.category_id.is_not(None),
+        Transaction.category_exception.is_(False),
     ).order_by(Transaction.transaction_date.desc(), Transaction.id.desc()).limit(500)).all()
     same_merchant = [item for item in history if _normalize(item.description) == normalized]
     if same_merchant:
@@ -156,50 +158,223 @@ def _card_query(value: str) -> str:
     return " ".join(word for word in _normalize(value).split() if word not in CARD_QUERY_NOISE)
 
 
-def _resolve_category(db: Session, workspace_id: int, value: str) -> tuple[Category | None, list[str]]:
-    normalized_value = _normalize(value)
-    words = normalized_value.split()
+CATEGORY_ANSWER_NOISE = {"categoria", "subcategoria", "de", "da", "do", "para", "pra"}
+
+
+def _normalize_category_answer(value: str) -> str:
+    text = unicodedata.normalize("NFKD", str(value or "").casefold())
+    text = "".join(char for char in text if not unicodedata.combining(char))
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return " ".join(word for word in text.split() if word not in CATEGORY_ANSWER_NOISE)
+
+
+def _category_label_norm(category: Category) -> str:
+    parent = _normalize_category_answer(category.parent_name or "")
+    name = _normalize_category_answer(category.name)
+    return f"{parent} {name}".strip() if parent else name
+
+
+def _pending_categories(db: Session, workspace_id: int, options) -> list[Category]:
+    if options is None:
+        return []
+    if isinstance(options, str):
+        try:
+            options = json.loads(options)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(options, list):
+        return []
     categories = db.scalars(select(Category).where(
         Category.workspace_id == workspace_id, Category.kind == TransactionType.expense,
-    )).all()
+    ).order_by(Category.id)).all()
+    by_id = {category.id: category for category in categories}
+    result = []
+    for item in options:
+        if isinstance(item, Category):
+            result.append(item)
+        elif isinstance(item, int) and item in by_id:
+            result.append(by_id[item])
+        elif isinstance(item, str):
+            if item.isdigit() and int(item) in by_id:
+                result.append(by_id[int(item)])
+                continue
+            normalized = _normalize_category_answer(item)
+            matches = [category for category in categories if _category_label_norm(category) == normalized]
+            if len(matches) == 1:
+                result.append(matches[0])
+    return result
+
+
+def draft_category_options(db: Session, draft: TelegramExpenseDraft | None) -> list[Category]:
+    if not draft or not draft.category_options:
+        return []
+    return _pending_categories(db, draft.workspace_id, draft.category_options)
+
+
+def _category_answer(db: Session, workspace_id: int, texto: str,
+                     opcoes_pendentes=None) -> dict:
+    categories = db.scalars(select(Category).where(
+        Category.workspace_id == workspace_id, Category.kind == TransactionType.expense,
+    ).order_by(Category.id)).all()
+    pending = _pending_categories(db, workspace_id, opcoes_pendentes)
+    normalized = _normalize_category_answer(texto)
+    if not normalized:
+        return {"status": "none", "category": None, "candidates": []}
+    if normalized.isdigit() and pending:
+        position = int(normalized)
+        if 1 <= position <= len(pending):
+            return {"status": "resolved", "category": pending[position - 1], "candidates": []}
+        return {"status": "ambiguous", "category": None, "candidates": pending}
     aliases = {
         "farmacia": ("saude", "medicamentos"),
         "drogaria": ("saude", "medicamentos"),
         "saude farmacia": ("saude", "medicamentos"),
         "saude drogaria": ("saude", "medicamentos"),
     }
-    alias_target = aliases.get(normalized_value)
+    alias_target = aliases.get(normalized)
     if alias_target:
         alias_matches = [
             category for category in categories
-            if _normalize(category.parent_name or "") == alias_target[0]
-            and _normalize(category.name) == alias_target[1]
+            if _normalize_category_answer(category.parent_name or "") == alias_target[0]
+            and _normalize_category_answer(category.name) == alias_target[1]
         ]
         if len(alias_matches) == 1:
-            return alias_matches[0], []
-    exact_names = [category for category in categories if _normalize(category.name) == normalized_value]
-    if len(exact_names) == 1:
-        return exact_names[0], []
-    parent_matches = [category for category in categories if _normalize(category.parent_name or "") == normalized_value]
-    if parent_matches:
-        return None, [f"{category.parent_name} > {category.name}" for category in parent_matches]
-    matches = [category for category in categories if all(
-        word in _normalize(f"{category.parent_name or ''} {category.name}") for word in words
-    )]
-    if len(matches) == 1:
-        return matches[0], []
-    requested_parent = normalized_value.split(" ", 1)[0] if words else ""
+            return {"status": "resolved", "category": alias_matches[0], "candidates": []}
+    label_matches = [
+        category for category in categories
+        if category.parent_name and _category_label_norm(category) == normalized
+    ]
+    if len(label_matches) == 1:
+        return {"status": "resolved", "category": label_matches[0], "candidates": []}
+    if len(label_matches) > 1:
+        return {"status": "ambiguous", "category": None, "candidates": label_matches}
+    words = normalized.split()
+    for index in range(1, len(words)):
+        parent_query = " ".join(words[:index])
+        child_query = " ".join(words[index:])
+        cut_matches = [
+            category for category in categories
+            if category.parent_name
+            and _normalize_category_answer(category.parent_name) == parent_query
+            and _normalize_category_answer(category.name) == child_query
+        ]
+        if len(cut_matches) == 1:
+            return {"status": "resolved", "category": cut_matches[0], "candidates": []}
+        if len(cut_matches) > 1:
+            return {"status": "ambiguous", "category": None, "candidates": cut_matches}
+    name_matches = [category for category in categories if _normalize_category_answer(category.name) == normalized]
+    if len(name_matches) == 1:
+        return {"status": "resolved", "category": name_matches[0], "candidates": []}
+    if len(name_matches) > 1:
+        self_named = [
+            category for category in name_matches
+            if category.parent_name
+            and _normalize_category_answer(category.parent_name) == normalized
+            and _normalize_category_answer(category.name) == normalized
+        ]
+        if len(self_named) == 1:
+            return {"status": "resolved", "category": self_named[0], "candidates": []}
+        return {"status": "ambiguous", "category": None, "candidates": name_matches}
     parent_matches = [
         category for category in categories
-        if _normalize(category.parent_name or "") == requested_parent
+        if category.parent_name and _normalize_category_answer(category.parent_name) == normalized
     ]
     if parent_matches:
-        return None, [f"{category.parent_name} > {category.name}" for category in parent_matches]
-    return None, [f"{category.parent_name} > {category.name}" for category in matches[:12]]
+        self_child = [
+            category for category in parent_matches
+            if _normalize_category_answer(category.name) == normalized
+        ]
+        if len(self_child) == 1:
+            return {"status": "resolved", "category": self_child[0], "candidates": []}
+        if len(parent_matches) == 1:
+            return {"status": "resolved", "category": parent_matches[0], "candidates": []}
+        return {"status": "ambiguous", "category": None, "candidates": parent_matches}
+    prefix_matches = [
+        category for category in categories
+        if len(normalized) >= 3 and _normalize_category_answer(category.name).startswith(normalized)
+    ]
+    if len(prefix_matches) == 1:
+        return {"status": "resolved", "category": prefix_matches[0], "candidates": []}
+    scored = []
+    for category in categories:
+        score = max(
+            SequenceMatcher(None, normalized, _normalize_category_answer(category.name)).ratio(),
+            SequenceMatcher(None, normalized, _category_label_norm(category)).ratio(),
+        )
+        if score >= 0.85:
+            scored.append((score, category))
+    if scored:
+        best_score = max(score for score, _category in scored)
+        contenders = [category for score, category in scored if score >= best_score - 0.08]
+        if len(contenders) == 1:
+            return {"status": "resolved", "category": contenders[0], "candidates": []}
+        if len({_normalize_category_answer(category.name) for category in contenders}) == 1:
+            self_named = [
+                category for category in contenders
+                if category.parent_name
+                and _normalize_category_answer(category.parent_name) == _normalize_category_answer(category.name)
+            ]
+            if len(self_named) == 1:
+                return {"status": "resolved", "category": self_named[0], "candidates": []}
+        contenders.sort(key=lambda category: (
+            -max(
+                SequenceMatcher(None, normalized, _normalize_category_answer(category.name)).ratio(),
+                SequenceMatcher(None, normalized, _category_label_norm(category)).ratio(),
+            ),
+            category.id,
+        ))
+        return {"status": "ambiguous", "category": None, "candidates": contenders}
+    if len(prefix_matches) > 1:
+        return {"status": "ambiguous", "category": None, "candidates": prefix_matches}
+    return {"status": "none", "category": None, "candidates": []}
+
+
+def resolve_category_answer(db: Session, workspace_id: int, texto: str,
+                            opcoes_pendentes=None) -> dict:
+    answer = _category_answer(db, workspace_id, texto, opcoes_pendentes)
+    return {
+        "status": answer["status"],
+        "category": answer["category"],
+        "candidates": [_category_label(category) for category in answer["candidates"]],
+    }
+
+
+def _resolve_category(db: Session, workspace_id: int, value: str) -> tuple[Category | None, list[str]]:
+    answer = resolve_category_answer(db, workspace_id, value)
+    if answer["status"] == "resolved":
+        return answer["category"], []
+    return None, answer["candidates"]
+
+
+def _category_similarity(query: str, category: Category) -> float:
+    normalized = _normalize_category_answer(query)
+    if not normalized:
+        return 0.0
+    return max(
+        SequenceMatcher(None, normalized, _normalize_category_answer(category.name)).ratio(),
+        SequenceMatcher(None, normalized, _category_label_norm(category)).ratio(),
+    )
+
+
+def _best_category_candidate(query: str, candidates: list[Category]) -> Category | None:
+    if not candidates:
+        return None
+    ranked = sorted(candidates, key=lambda category: (
+        -_category_similarity(query, category),
+        -int(bool(category.parent_name)
+             and _normalize_category_answer(category.parent_name) == _normalize_category_answer(category.name)),
+        category.id,
+    ))
+    best = ranked[0]
+    if _category_similarity(query, best) < 0.45:
+        return None
+    return best
 
 
 def update_expense_draft(db: Session, user: User, *, description: str | None = None,
                          category: str | None = None,
+                         category_one_time: bool | None = None,
+                         category_option: int | None = None,
                          payment_method: str | None = None, card: str | None = None,
                          transaction_date: date | None = None,
                          person: Person | None = None) -> tuple[TelegramExpenseDraft | None, list[str], list[str]]:
@@ -208,6 +383,7 @@ def update_expense_draft(db: Session, user: User, *, description: str | None = N
         return None, [], []
     missing = []
     category_options = []
+    notice = None
     if person and person.id != draft.person_id:
         if not _person_is_writable(db, user, person):
             missing.append("area com permissao de escrita")
@@ -222,12 +398,53 @@ def update_expense_draft(db: Session, user: User, *, description: str | None = N
             draft.description = normalized_description[:180]
         else:
             missing.append("descricao valida")
-    if category:
-        resolved_category, category_options = _resolve_category(db, draft.workspace_id, category)
-        if not resolved_category:
-            missing.append("subcategoria" if category_options else "categoria valida")
+    has_category_input = bool(category) or category_option not in (None, "")
+    if has_category_input:
+        if category_option not in (None, ""):
+            try:
+                request_text = str(int(category_option))
+            except (TypeError, ValueError):
+                request_text = str(category_option).strip()
         else:
+            request_text = str(category).strip()
+        pending = draft_category_options(db, draft)
+        answer = _category_answer(db, draft.workspace_id, request_text, pending)
+        if answer["status"] == "resolved":
+            resolved_category = answer["category"]
             draft.category_id = resolved_category.id
+            draft.category_source = "user"
+            draft.one_time_category = bool(category_one_time or False)
+            draft.category_request = None
+            draft.category_options = None
+            draft.category_attempts = 0
+        elif (draft.category_attempts or 0) >= 1:
+            pool = pending or answer["candidates"]
+            best = _best_category_candidate(request_text, pool)
+            if best:
+                draft.category_id = best.id
+                draft.category_source = "user"
+                draft.one_time_category = bool(category_one_time or False)
+                draft.category_request = None
+                draft.category_options = None
+                draft.category_attempts = 0
+                notice = {"type": "guessed", "category": _category_label(best)}
+            else:
+                current_label = _category_label(draft.category) if draft.category else SEM_CATEGORIA
+                draft.category_request = None
+                draft.category_options = None
+                draft.category_attempts = 0
+                if category_one_time is not None:
+                    draft.one_time_category = bool(category_one_time)
+                notice = {"type": "kept", "text": request_text, "current": current_label}
+        else:
+            candidates = answer["candidates"]
+            draft.category_request = request_text[:120]
+            draft.category_options = json.dumps([item.id for item in candidates[:8]])
+            draft.category_attempts = 1
+            if category_one_time is not None:
+                draft.one_time_category = bool(category_one_time)
+            category_options = [_category_label(item) for item in candidates[:8]]
+            missing.append("subcategoria" if category_options else "categoria valida")
     if transaction_date:
         draft.transaction_date = transaction_date
     if payment_method:
@@ -257,6 +474,7 @@ def update_expense_draft(db: Session, user: User, *, description: str | None = N
             missing.append("cartao (" + ", ".join(item.name for item in cards) + ")")
     db.commit()
     db.refresh(draft)
+    draft._category_notice = notice
     return draft, missing, category_options
 
 
@@ -278,13 +496,22 @@ def create_expense_draft(db: Session, user: User, expense: ExpenseInput, now: da
         user_id=user.id, workspace_id=workspace_id, person_id=person.id,
         description=expense.description, amount=expense.amount, transaction_date=date.today(),
         category_id=category.id if category else None,
+        category_source="inferred" if category else None,
         expires_at=now + timedelta(minutes=DRAFT_TTL_MINUTES),
     )
     if (active and active.person_id == person.id and active.amount == expense.amount
             and _normalize(active.description) == _normalize(expense.description)):
         # Mesmo gasto preparado de novo (ex.: o modelo repete a ferramenta ao receber o cartao):
         # categoria e pagamento ja escolhidos nao podem se perder no rascunho novo.
-        draft.category_id = draft.category_id or active.category_id
+        if active.category_source == "user":
+            draft.category_id = active.category_id
+        else:
+            draft.category_id = draft.category_id or active.category_id
+        draft.category_source = active.category_source
+        draft.one_time_category = active.one_time_category
+        draft.category_request = active.category_request
+        draft.category_options = active.category_options
+        draft.category_attempts = active.category_attempts
         draft.payment_method = active.payment_method
         draft.card_id, draft.account_id = active.card_id, active.account_id
         draft.transaction_date = active.transaction_date
@@ -314,6 +541,8 @@ def confirm_expense_draft(db: Session, user: User, now: datetime | None = None) 
     draft = get_active_draft(db, user.id, now)
     if not draft:
         return None
+    if draft.category_request:
+        return None
     person = db.get(Person, draft.person_id)
     if not person or not _person_is_writable(db, user, person):
         return None
@@ -331,6 +560,7 @@ def confirm_expense_draft(db: Session, user: User, now: datetime | None = None) 
         person_id=draft.person_id, category_id=draft.category_id, account_id=draft.account_id,
         card_id=draft.card_id, payment_method=draft.payment_method,
         created_by_id=user.id, source="telegram",
+        category_exception=bool(draft.one_time_category),
     )
     db.add(transaction)
     db.flush()

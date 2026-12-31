@@ -61,11 +61,14 @@ def format_memory_context(memories: list[UserMemory]) -> str:
 
 
 def store_candidates(db: Session, user_id: int, candidates: list[dict],
-                     source: str = "automatic_extraction", override: bool = False) -> int:
+                     source: str = "automatic_extraction", override: bool = False,
+                     blocked_types: set[str] | None = None) -> int:
     """``override``: preferencia declarada pelo usuario, substitui o valor anterior do mesmo assunto."""
     stored = 0
     for candidate in candidates[:10]:
         memory_type = str(candidate.get("type") or "").strip()
+        if blocked_types and memory_type in blocked_types:
+            continue
         subject = " ".join(str(candidate.get("subject") or "").split())[:160]
         summary = " ".join(str(candidate.get("summary") or "").split())[:500]
         value = candidate.get("value")

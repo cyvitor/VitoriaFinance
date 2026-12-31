@@ -2,7 +2,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
 
-from sqlalchemy import Boolean, Date, DateTime, Enum as SAEnum, ForeignKey, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, Enum as SAEnum, ForeignKey, Numeric, String, Text, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -118,6 +118,11 @@ class TelegramExpenseDraft(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
     transaction_id: Mapped[int | None] = mapped_column(ForeignKey("transactions.id", ondelete="SET NULL"), nullable=True)
     fuel_details: Mapped[str | None] = mapped_column(Text, nullable=True)
+    one_time_category: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    category_source: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    category_request: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    category_options: Mapped[str | None] = mapped_column(Text, nullable=True)
+    category_attempts: Mapped[int] = mapped_column(default=0, server_default="0", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     person: Mapped["Person"] = relationship()
@@ -506,6 +511,7 @@ class Transaction(Base):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_by_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     source: Mapped[str] = mapped_column(String(30), default="web", index=True)
+    category_exception: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     account: Mapped[Account | None] = relationship(foreign_keys=[account_id])
     destination_account: Mapped[Account | None] = relationship(foreign_keys=[destination_account_id])

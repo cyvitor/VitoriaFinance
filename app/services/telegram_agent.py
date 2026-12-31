@@ -9,13 +9,16 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Account, FuelFillup, Person, SystemSetting, TelegramConversationMessage, TelegramPendingAction, Transaction, User, Vehicle
+from app.models import (
+    Account, Category, FuelFillup, Person, SystemSetting, TelegramConversationMessage, TelegramExpenseDraft,
+    TelegramPendingAction, Transaction, User, Vehicle,
+)
 from app.logging_config import get_bot_logger
 from app.services.access_context import build_user_access_context, scope_to_principal_area
 from app.services.financial_tools import TOOLS, ToolError, execute_tool
 from app.services.llm_client import LLMConfig, LLMUnavailable, chat_completion, load_llm_config
 from app.services.telegram_ai import AIResponseFormatError, AIServiceDown, AIToolSelectionError, AIUnavailableError
-from app.services.telegram_expenses import get_active_draft
+from app.services.telegram_expenses import draft_category_options, get_active_draft
 from app.services.user_memory import format_memory_context, relevant_memories, store_candidates
 
 logger = get_bot_logger()
@@ -65,9 +68,9 @@ Ferramentas permitidas e argumentos:
 - preparar_amortizacao_financiamento: {"financing":texto opcional,"new_outstanding_balance":numero opcional,"remaining_installments":inteiro opcional,"new_installment_amount":numero opcional,"amortized_amount":numero opcional,"strategy":"reduce_term|reduce_installment|reduce_both" opcional,"amortization_date":"YYYY-MM-DD" opcional,"notes":texto opcional}
 - confirmar_acao_pendente: {}
 - cancelar_acao_pendente: {}
-- preparar_despesa: {"amount":numero,"description":texto,"transaction_date":"YYYY-MM-DD" opcional,"category":texto opcional,"payment_method":"cash|credit" opcional,"card":texto opcional,"liters":numero opcional,"odometer_km":numero opcional,"price_per_liter":numero opcional,"full_tank":booleano opcional}. Em combustivel, envie litros/quilometragem/preco por litro/tanque cheio se o usuario ja informou ("100 gasolina, 14,51 litros" -> liters 14.51). Omita category quando o usuario nao disse a categoria; o backend identifica pelo estabelecimento. Se o usuario nao disse cartao nem forma de pagamento e as memorias trazem uma preferencia confirmada de cartao padrao, envie card e payment_method dessa preferencia (ex.: card "C6", payment_method "credit"); nunca deixe ambos vazios nesse caso.
+- preparar_despesa: {"amount":numero,"description":texto,"transaction_date":"YYYY-MM-DD" opcional,"category":texto opcional,"category_one_time":booleano opcional,"category_option":inteiro opcional,"payment_method":"cash|credit" opcional,"card":texto opcional,"liters":numero opcional,"odometer_km":numero opcional,"price_per_liter":numero opcional,"full_tank":booleano opcional}. Em combustivel, envie litros/quilometragem/preco por litro/tanque cheio se o usuario ja informou ("100 gasolina, 14,51 litros" -> liters 14.51). Omita category quando o usuario nao disse a categoria; o backend identifica pelo estabelecimento. category_one_time=true quando o usuario limitar a categoria a este gasto. category_option e o numero de uma opcao da lista pendente. Se o usuario nao disse cartao nem forma de pagamento e as memorias trazem uma preferencia confirmada de cartao padrao, envie card e payment_method dessa preferencia (ex.: card "C6", payment_method "credit"); nunca deixe ambos vazios nesse caso.
 - preparar_despesas: {"expenses":[objetos com os mesmos campos de preparar_despesa, um para cada gasto]}
-- atualizar_despesa: {"description":texto opcional,"transaction_date":"YYYY-MM-DD" opcional,"area":texto opcional,"category":texto opcional,"payment_method":"cash|credit" opcional,"card":texto opcional}
+- atualizar_despesa: {"description":texto opcional,"transaction_date":"YYYY-MM-DD" opcional,"area":texto opcional,"category":texto opcional,"category_one_time":booleano opcional,"category_option":inteiro opcional,"payment_method":"cash|credit" opcional,"card":texto opcional}
 - sugerir_categoria_despesa: {}
 - salvar_preferencia: {"subject":chave curta em minusculas,"summary":frase objetiva em pt-BR descrevendo a regra,"value":objeto opcional com os dados}. Guarda uma preferencia duradoura declarada pelo usuario (ex.: sem cartao informado usar C6 credito; sem data informada usar hoje). Nao grava lancamento financeiro.
 - confirmar_despesa: {}
@@ -148,227 +151,12 @@ def receipt_prompt(extracted: str, caption: str = "") -> str:
               "o resumo e receber confirma\u00e7\u00e3o expl\u00edcita.")
 
 
-def _looks_like_multiple_expenses(text: str) -> bool:
-    if text.startswith(RECEIPT_PROMPT_PREFIX):
-        return False  # um comprovante e um unico gasto; os varios valores sao itens/datas/totais
-    normalized = _normalized_text(text)
-    if not any(term in normalized for term in ("gastei", "comprei", "paguei", "despesa")):
-        return False
-    amounts = re.findall(r"(?<![\w/])\d+(?:[.,]\d{1,2})?(?![\w/])", normalized)
-    return len(amounts) >= 2 and bool(re.search(r"\b(e|mais|tambem)\b", normalized))
-
-
-def _planned_spending_from_messages(text: str, history: list[dict]) -> Decimal | None:
-    candidates = [text] + [
-        str(item.get("content") or "") for item in reversed(history)
-        if item.get("role") == "user"
-    ]
-    patterns = (
-        r"(?:r\$\s*)?(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})|\d+(?:[.,]\d{1,2})?)",
-    )
-    for candidate in candidates:
-        normalized = _normalized_text(candidate)
-        if not any(term in normalized for term in ("gastar", "gasto", "comprar", "compra")):
-            continue
-        for pattern in patterns:
-            match = re.search(pattern, candidate, re.IGNORECASE)
-            if not match:
-                continue
-            raw = match.group(1)
-            if "," in raw:
-                raw = raw.replace(".", "").replace(",", ".")
-            try:
-                return Decimal(raw)
-            except InvalidOperation:
-                continue
-    return None
-
-
-def _enforce_balance_intent(text: str, history: list[dict], decision: dict) -> dict:
-    """Garante que credito/orcamento mensal nao seja confundido com limite do cartao ou caixa."""
-    normalized = _normalized_text(text)
-    mentions_credit = "credito" in normalized or "cartao" in normalized
-    asks_month_close = any(term in normalized for term in (
-        "fechar o mes", "fecha o mes", "consigo fechar", "vou conseguir fechar",
-    ))
-    asks_planned_credit_spending = mentions_credit and any(term in normalized for term in (
-        "posso gastar", "posso comprar", "se eu gastar", "se eu comprar", "gastar no", "comprar no",
-    ))
-    if not (mentions_credit and (asks_month_close or asks_planned_credit_spending)):
-        return decision
-    arguments = dict(decision.get("arguments") or {})
-    arguments["payment_method"] = "credit"
-    planned_spending = _planned_spending_from_messages(text, history)
-    if planned_spending is not None:
-        arguments["planned_spending"] = float(planned_spending)
-    corrected = {"action": "tool", "tool": "consultar_saldo_livre", "arguments": arguments}
-    if corrected != decision:
-        logger.info("agent_decision_corrected reason=credit_month_projection original=%s corrected=%s", decision, corrected)
-    return corrected
-
-
 def _asks_spending_feasibility(text: str) -> bool:
     normalized = _normalized_text(text)
     return any(term in normalized for term in (
         "posso sair", "da para sair", "da pra sair", "consigo sair",
         "posso tomar", "da para tomar", "da pra tomar",
     ))
-
-
-def _enforce_spending_feasibility_intent(text: str, history: list[dict], decision: dict) -> dict:
-    """Usa a projecao completa quando o usuario pergunta se pode fazer um gasto de lazer."""
-    if not _asks_spending_feasibility(text):
-        return decision
-    arguments = dict(decision.get("arguments") or {})
-    # Filtros proprios de outras consultas nao pertencem a consultar_saldo_livre.
-    arguments = {key: value for key, value in arguments.items() if key in ("area", "card")}
-    normalized = _normalized_text(text)
-    if "credito" in normalized or "cartao" in normalized:
-        arguments["payment_method"] = "credit"
-    # "Posso sair?" inicia uma nova simulacao: nao reutilize valores de lancamentos antigos.
-    planned_spending = _planned_spending_from_messages(text, [])
-    if planned_spending is not None:
-        arguments["planned_spending"] = float(planned_spending)
-    corrected = {"action": "tool", "tool": "consultar_saldo_livre", "arguments": arguments}
-    if corrected != decision:
-        logger.info("agent_decision_corrected reason=spending_feasibility original=%s corrected=%s",
-                    decision, corrected)
-    return corrected
-
-
-def _enforce_transaction_period_intent(text: str, decision: dict, reference_date: date | None = None) -> dict:
-    if decision.get("action") != "tool" or decision.get("tool") not in (
-        "consultar_despesas", "consultar_receitas",
-    ):
-        return decision
-    normalized = _normalized_text(text)
-    today = reference_date or date.today()
-    target_date = None
-    if re.search(r"\b(hoje|hj)\b", normalized):
-        target_date = today
-    elif re.search(r"\b(ontem)\b", normalized):
-        target_date = today - timedelta(days=1)
-    elif re.search(r"\b(anteontem)\b", normalized):
-        target_date = today - timedelta(days=2)
-    if not target_date:
-        return decision
-    arguments = dict(decision.get("arguments") or {})
-    arguments["start_date"] = target_date.isoformat()
-    arguments["end_date"] = target_date.isoformat()
-    return {**decision, "arguments": arguments}
-
-
-def _requested_transaction_date(text: str, reference_date: date) -> tuple[date | None, bool]:
-    """Retorna a data explicitamente pedida e se a mensagem possui intenção de data."""
-    normalized = _normalized_text(text)
-    if re.search(r"\b(anteontem)\b", normalized):
-        return reference_date - timedelta(days=2), True
-    if re.search(r"\b(ontem)\b", normalized):
-        return reference_date - timedelta(days=1), True
-    if re.search(r"\b(hoje|hj)\b", normalized):
-        return reference_date, True
-    iso = re.search(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b", normalized)
-    numeric = re.search(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b", normalized)
-    day_only = re.search(r"\bdia\s+(\d{1,2})\b", normalized)
-    try:
-        if iso:
-            return date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3))), True
-        if numeric:
-            year = int(numeric.group(3)) if numeric.group(3) else reference_date.year
-            if year < 100:
-                year += 2000
-            return date(year, int(numeric.group(2)), int(numeric.group(1))), True
-        if day_only:
-            return date(reference_date.year, reference_date.month, int(day_only.group(1))), True
-    except ValueError:
-        # A ferramenta validará uma data que o modelo eventualmente tenha extraído.
-        return None, True
-    temporal_terms = (
-        "segunda", "terca", "quarta", "quinta", "sexta", "sabado", "domingo",
-        "semana passada", "mes passado",
-    )
-    return None, any(term in normalized for term in temporal_terms)
-
-
-def _enforce_expense_reference_date(decision: dict, reference_date: date, text: str = "") -> dict:
-    if decision.get("action") != "tool":
-        return decision
-    tool_name = decision.get("tool")
-    arguments = dict(decision.get("arguments") or {})
-    requested_date, has_explicit_date = _requested_transaction_date(text, reference_date)
-    if tool_name in ("preparar_despesa", "preparar_receita"):
-        if requested_date:
-            arguments["transaction_date"] = requested_date.isoformat()
-        elif not has_explicit_date or not arguments.get("transaction_date"):
-            # Sem data na mensagem, nunca aceite uma data reaproveitada pelo modelo ou pelo histórico.
-            arguments["transaction_date"] = reference_date.isoformat()
-    elif tool_name == "preparar_despesas":
-        expenses = []
-        for item in arguments.get("expenses") or []:
-            normalized_item = dict(item)
-            if not has_explicit_date:
-                normalized_item["transaction_date"] = reference_date.isoformat()
-            expenses.append(normalized_item)
-        arguments["expenses"] = expenses
-    else:
-        return decision
-    return {**decision, "arguments": arguments}
-
-
-def _enforce_category_recommendation_intent(text: str, has_draft: bool, decision: dict) -> dict:
-    if not has_draft:
-        return decision
-    normalized = _normalized_text(text)
-    asks_category = "categoria" in normalized and any(term in normalized for term in (
-        "procure", "busque", "escolha", "sugira", "indique", "mais se encaixa",
-        "mais se aproxima", "mais adequada", "melhor categoria",
-    ))
-    if not asks_category:
-        return decision
-    corrected = {"action": "tool", "tool": "sugerir_categoria_despesa", "arguments": {}}
-    logger.info("agent_decision_corrected reason=expense_category_recommendation original=%s corrected=%s",
-                decision, corrected)
-    return corrected
-
-
-def _enforce_pending_expense_intent(text: str, has_draft: bool, decision: dict) -> dict:
-    """Complementos de um rascunho devem atualiza-lo, nunca recria-lo a partir do historico."""
-    if not has_draft or decision.get("action") != "tool" or decision.get("tool") != "preparar_despesa":
-        return decision
-    # Um novo valor explicito caracteriza outro gasto; sem valor, trata-se de complemento do atual.
-    if re.search(r"\b\d+(?:[.,]\d{1,2})?\b", text):
-        return decision
-    corrected = {"action": "tool", "tool": "atualizar_despesa",
-                 "arguments": dict(decision.get("arguments") or {})}
-    logger.info("agent_decision_corrected reason=pending_expense_update original=%s corrected=%s", decision, corrected)
-    return corrected
-
-
-def _enforce_pending_description_intent(text: str, has_draft: bool, decision: dict) -> dict:
-    """Preserva correcoes explicitas de descricao mesmo quando o modelo extrai apenas a categoria."""
-    if not has_draft:
-        return decision
-    normalized = _normalized_text(text)
-    if "descri" not in normalized:
-        return decision
-    match = re.search(
-        r"(?:coloque|colocar|mude|mudar|altere|alterar|corrija|corrigir)\s+"
-        r"(?:(?:a|na)\s+)?descri(?:cao|ção)\s*(?:para|:)?\s*(.+?)"
-        r"(?=\s*[,;]\s*(?:e\s+)?categoria\b|$)",
-        text, re.IGNORECASE,
-    )
-    if not match:
-        return decision
-    description = " ".join(match.group(1).strip(" .,:;-\t").split())
-    if not description:
-        return decision
-    arguments = dict(decision.get("arguments") or {})
-    arguments["description"] = description[:180]
-    corrected = {"action": "tool", "tool": "atualizar_despesa", "arguments": arguments}
-    if corrected != decision:
-        logger.info("agent_decision_corrected reason=pending_expense_description original=%s corrected=%s",
-                    decision, corrected)
-    return corrected
 
 
 CONFIRM_WORDS = {
@@ -394,7 +182,13 @@ def _simple_reply_kind(text: str) -> str | None:
 
 
 def _local_pending_decision(text: str, has_draft: bool,
-                            pending_action: TelegramPendingAction | None) -> dict | None:
+                            pending_action: TelegramPendingAction | None,
+                            category_options: list[int] | None = None) -> dict | None:
+    if has_draft and category_options and re.fullmatch(r"\d+", text.strip()):
+        position = int(text.strip())
+        if 1 <= position <= len(category_options):
+            return {"action": "tool", "tool": "atualizar_despesa",
+                    "arguments": {"category_option": position}}
     kind = _simple_reply_kind(text)
     if not kind:
         return None
@@ -407,72 +201,7 @@ def _local_pending_decision(text: str, has_draft: bool,
     return {"action": "tool", "tool": tool, "arguments": {}}
 
 
-def _enforce_pending_confirmation_intent(text: str, has_draft: bool, decision: dict) -> dict:
-    if not has_draft:
-        return decision
-    normalized = _normalized_text(text).strip(" .,!?:;")
-    negative_terms = ("nao", "cancela", "cancelar", "cancele", "ja foi registrado", "ignore")
-    if any(term in normalized for term in negative_terms):
-        corrected = {"action": "tool", "tool": "cancelar_despesa", "arguments": {}}
-    elif normalized in {"sim", "pode", "confirmo", "confirmar", "yes", "ok", "okay", "certo"}:
-        corrected = {"action": "tool", "tool": "confirmar_despesa", "arguments": {}}
-    else:
-        return decision
-    if corrected != decision:
-        logger.info("agent_decision_corrected reason=pending_expense_confirmation original=%s corrected=%s",
-                    decision, corrected)
-    return corrected
-
-
-def _enforce_pending_action_confirmation_intent(
-    text: str, pending_action: TelegramPendingAction | None, decision: dict,
-) -> dict:
-    if not pending_action or pending_action.status != "awaiting_confirmation":
-        return decision
-    normalized = _normalized_text(text).strip(" .,!?:;")
-    negative_terms = ("nao", "cancela", "cancelar", "cancele", "ignore")
-    if any(term in normalized for term in negative_terms):
-        corrected = {"action": "tool", "tool": "cancelar_acao_pendente", "arguments": {}}
-    elif normalized in {"sim", "pode", "confirmo", "confirmar", "yes", "ok", "okay", "certo"}:
-        corrected = {"action": "tool", "tool": "confirmar_acao_pendente", "arguments": {}}
-    else:
-        return decision
-    if corrected != decision:
-        logger.info("agent_decision_corrected reason=pending_action_confirmation original=%s corrected=%s",
-                    decision, corrected)
-    return corrected
-
-
-def _enforce_pending_income_collection_intent(
-    db: Session, text: str, pending_action: TelegramPendingAction | None, decision: dict,
-) -> dict:
-    if (
-        not pending_action
-        or pending_action.action_type != "income_registration"
-        or pending_action.status != "collecting"
-    ):
-        return decision
-    payload = json.loads(pending_action.payload)
-    person_id = payload.get("person_id")
-    if not person_id:
-        return decision
-    normalized = _normalized_text(text).strip(" .,!?:;")
-    accounts = db.scalars(select(Account).where(
-        Account.person_id == person_id, Account.is_active.is_(True),
-    )).all()
-    matches = [item for item in accounts if _normalized_text(item.name) == normalized]
-    if len(matches) != 1:
-        return decision
-    corrected = {
-        "action": "tool", "tool": "preparar_receita",
-        "arguments": {"account": matches[0].name},
-    }
-    logger.info("agent_decision_corrected reason=pending_income_account original=%s corrected=%s",
-                decision, corrected)
-    return corrected
-
-
-def _enforce_fixed_bill_intent(db: Session, user: User, text: str, decision: dict) -> dict:
+def _route_fixed_bill_intent(db: Session, user: User, text: str, decision: dict) -> dict:
     """Palavras-chave e match de conta fixa em aberto redirecionam preparar_despesa."""
     if decision.get("action") != "tool" or decision.get("tool") != "preparar_despesa":
         return decision
@@ -518,19 +247,13 @@ def _select_decision(token: str, model: str, messages: list[dict], text: str, re
     format_error = None
     tool_required = False
     for attempt in range(1, 4):
-        raw = _complete(token, model, retry_messages,
-                        700 if _looks_like_multiple_expenses(text) else 350, json_mode=True)
+        raw = _complete(token, model, retry_messages, 350, json_mode=True)
         try:
             decision = _normalize_decision(_json_from_model(raw))
             if decision.get("action") not in ("tool", "respond"):
                 raise ValueError("action ausente ou invalida")
             if decision.get("action") == "tool" and not decision.get("tool"):
                 raise ValueError("ferramenta ausente")
-            if _looks_like_multiple_expenses(text) and (
-                decision.get("action") != "tool" or decision.get("tool") != "preparar_despesas"
-            ):
-                tool_required = True
-                raise AIToolSelectionError("Todos os gastos da mensagem devem ser preparados em lote")
             if require_tool and decision.get("action") != "tool":
                 tool_required = True
                 raise AIToolSelectionError("O comprovante exige a ferramenta de despesa para gerar o rascunho")
@@ -571,6 +294,22 @@ def _pending_context(db: Session, user: User) -> str:
         parts.append(f"Acao pendente: tipo={action.action_type}, status={action.status}, dados={action.payload}")
     if expense:
         parts.append(f"Despesa pendente: {expense.description}, valor={expense.amount}, aguardando confirmacao")
+        current = "Sem categoria"
+        if expense.category:
+            current = (f"{expense.category.parent_name} > {expense.category.name}"
+                       if expense.category.parent_name else expense.category.name)
+        parts.append(f"Categoria atual: {current}")
+        if expense.category_request:
+            parts.append(f"Categoria pedida: {expense.category_request}")
+        options = draft_category_options(db, expense)
+        if options:
+            numbered = "\n".join(
+                f"{index}. {category.parent_name} > {category.name}"
+                if category.parent_name else f"{index}. {category.name}"
+                for index, category in enumerate(options, start=1)
+            )
+            parts.append("opcoes_de_categoria:\n" + numbered)
+        parts.append(f"one_time_category: {'true' if expense.one_time_category else 'false'}")
     return "\n".join(parts) or "Nenhuma acao pendente."
 
 
@@ -997,12 +736,12 @@ def _expense_tool_reply_base(tool_name: str, result: dict, model_reply: str) -> 
         summary = str(result["summary"]).replace("\n\nPosso registrar?", "")
         options = result.get("category_options") or []
         if options:
-            choices = "\n".join(f"- {item}" for item in options)
-            instruction = "Escolha uma destas opções válidas:\n\n" + choices
+            choices = "\n".join(f"{index}. {item}" for index, item in enumerate(options, start=1))
+            instruction = "Qual categoria? Responda com o número ou o nome:\n" + choices
         else:
             missing = ", ".join(result.get("missing_fields") or ["informações pendentes"])
             instruction = f"Falta informar: **{missing}**."
-        return "Estou me referindo a esta despesa:\n\n" + summary + "\n\n" + instruction
+        return summary + "\n\n" + instruction
     if (tool_name in ("preparar_despesa", "preparar_despesas", "atualizar_despesa")
             and result.get("status") == "awaiting_confirmation" and result.get("summary")):
         # O modelo costuma reescrever a confirmacao ("Confirma o gasto de...", "Confirmei aqui:").
@@ -1086,6 +825,7 @@ def _extract_memories(db: Session, user: User, token: str, model: str) -> None:
 O processo e automatico; o usuario nao precisa pedir para memorizar.
 Nao memorize saldos, faturas, totais mensais, senhas, tokens, codigos, resultados momentaneos ou suposicoes da assistente.
 Memorize associacoes declaradas de estabelecimento, conta, cartao, categoria, area, financiamento, preferencia ou meta.
+Pedidos limitados a um unico gasto ('so desta vez', 'apenas neste gasto') nunca viram memoria.
 Retorne SOMENTE JSON valido: {"candidates":[{"type":"merchant_alias|preferred_account|preferred_card|category_preference|financial_area_alias|financing_alias|user_preference|financial_goal","subject":"chave curta","value":{},"summary":"frase objetiva em pt-BR","confidence":0.4}]}
 Regras padrao declaradas pelo usuario (cartao, forma de pagamento ou data quando nao informados) usam type user_preference com confianca 0.95. Use confianca acima de 0.85 apenas quando o usuario declarou ou confirmou explicitamente. Se nao houver fato duravel, retorne {"candidates":[]}."""
     try:
@@ -1095,7 +835,16 @@ Regras padrao declaradas pelo usuario (cartao, forma de pagamento ou data quando
         payload = _json_from_model(content)
         candidates = payload.get("candidates")
         if isinstance(candidates, list):
-            stored = store_candidates(db, user.id, candidates)
+            cutoff = datetime.utcnow() - timedelta(minutes=30)
+            recent_one_time = db.scalar(select(TelegramExpenseDraft.id).where(
+                TelegramExpenseDraft.user_id == user.id,
+                TelegramExpenseDraft.one_time_category.is_(True),
+                TelegramExpenseDraft.status.in_(("awaiting_confirmation", "confirmed")),
+                ((TelegramExpenseDraft.created_at >= cutoff)
+                 | (TelegramExpenseDraft.resolved_at >= cutoff)),
+            ))
+            blocked = {"category_preference", "merchant_alias"} if recent_one_time else None
+            stored = store_candidates(db, user.id, candidates, blocked_types=blocked)
             logger.debug("memory_extraction user_id=%s candidates=%s stored=%s", user.id, len(candidates), stored)
     except (AIUnavailableError, json.JSONDecodeError, TypeError, ValueError):
         # A memoria e complementar; sua falha nunca invalida uma resposta ou operacao concluida.
@@ -1208,6 +957,10 @@ Se o usuario disser que quer adicionar um novo abastecimento e informar valor, c
 Se o usuario disser "esqueca", "vamos adicionar outro" ou equivalente e ja trouxer os dados de uma nova despesa na mesma mensagem, escolha preparar_despesa diretamente; o backend encerrara o complemento opcional anterior. Nao desperdice o turno chamando apenas cancelamento.
 Quando houver despesa pendente e o usuario corrigir ou complementar descricao, area, categoria, pagamento ou cartao, use atualizar_despesa e envie todos os campos informados. A area padrao do usuario deve ser usada ao iniciar uma despesa; so troque a area se ele pedir explicitamente. Nunca apenas diga que atualizou.
 Consultas e lancamentos usam somente a area principal com escrita. Nao peça categoria em preparar_despesa se o usuario nao informou uma; quando o resumo ja trouxer categoria, nao ofereca outra lista.
+Se o usuario pedir uma categoria, envie em category exatamente o texto dele (ex.: "outros", "outros outros", "padaria"); o backend resolve.
+Se ele limitar a categoria a este gasto (ex.: "so desta vez", "desta vez", "por enquanto", "excepcionalmente"), envie category_one_time=true. Isso NUNCA e preferencia: nao use salvar_preferencia. Use salvar_preferencia so para regra duradoura ("sempre", "de agora em diante", "lembra que").
+Se houver "opcoes_de_categoria" pendentes e o usuario responder com um numero, envie category_option; nao e valor de gasto.
+Se o pedido de categoria vier na mesma mensagem do gasto, envie category e category_one_time ja em preparar_despesa.
 Quando o usuario pedir para procurar, escolher ou sugerir a categoria de uma despesa pendente, use sugerir_categoria_despesa. Nao devolva apenas uma lista se o backend conseguir recomendar uma categoria.
 Para registrar dinheiro recebido, inclusive PIX, use preparar_receita. Se faltarem dados, chame preparar_receita novamente com a resposta do usuario. Nunca escolha uma conta de destino sem informacao suficiente.
 Se o usuario pedir ajuda para escolher uma categoria de receita, use consultar_categorias_receita. Para PIX, a categoria PIX pode ser inferida automaticamente quando existir; para outras receitas, confirme uma categoria valida antes de registrar.
@@ -1231,7 +984,12 @@ Retorne SOMENTE JSON valido em um destes formatos:
     if resume_note:
         system += "\n" + resume_note
     history = _conversation_history(db, user.id)
-    has_expense_draft = get_active_draft(db, user.id) is not None
+    active_draft = get_active_draft(db, user.id)
+    has_expense_draft = active_draft is not None
+    pending_category_ids = (
+        [category.id for category in draft_category_options(db, active_draft)]
+        if active_draft and active_draft.category_request else []
+    )
     pending_action = db.scalar(select(TelegramPendingAction).where(
         TelegramPendingAction.user_id == user.id,
         TelegramPendingAction.status.in_(["collecting", "awaiting_confirmation"]),
@@ -1239,13 +997,16 @@ Retorne SOMENTE JSON valido em um destes formatos:
     selector_messages = [{"role": "system", "content": system}, *history, {"role": "user", "content": text}]
     prefer_bill_action = bool(pending_action and pending_action.action_type == "fixed_bill_payment"
                               and pending_action.status == "awaiting_confirmation")
-    decision = _local_pending_decision(text, has_expense_draft and not prefer_bill_action, pending_action)
+    decision = _local_pending_decision(
+        text, has_expense_draft and not prefer_bill_action, pending_action, pending_category_ids,
+    )
+    local_decision = decision is not None
     if decision:
         logger.info("agent_decision_local user_id=%s tool=%s", user.id, decision["tool"])
     else:
         decision = _select_decision(token, model, selector_messages, text,
                                     require_tool=text.startswith(RECEIPT_PROMPT_PREFIX))
-        decision = _enforce_fixed_bill_intent(db, user, text, decision)
+        decision = _route_fixed_bill_intent(db, user, text, decision)
         decision = _replace_freeform_expense_confirmation(text, decision)
     db.add(_user_message(user, text, channel, user_message, stored_user_content))
     if decision.get("action") == "ask_choice":
@@ -1329,6 +1090,8 @@ apresente o saldo livre e a projecao mensal e pergunte o valor aproximado e como
         )
         if result.get("fixed_bill") or result.get("deterministic"):
             reply = str(result.get("message") or "")[:4000]
+        elif local_decision:
+            reply = _fallback_tool_reply(tool_name, result)
         elif tool_name == "consultar_gastos_cartao" and "items" in result:
             reply = _card_spending_reply(result)
         else:
@@ -1341,6 +1104,10 @@ apresente o saldo livre e a projecao mensal e pergunte o valor aproximado e como
                 reply = _fallback_tool_reply(tool_name, result)
         reply = _expense_tool_reply(tool_name, result, reply)[:4000]
         reply = _fuel_tool_reply(result, reply)[:4000]
+        if (local_decision and tool_name in ("cancelar_despesa", "cancelar_acao_pendente")
+                and not result.get("error") and not result.get("next_expense")
+                and result.get("cancelled") is not None):
+            reply = "Cancelado. Nada foi registrado."
         from app.services.bot_confirmations import keyboard_after_tool
         db.info["bot_keyboard"] = keyboard_after_tool(db, user.id, tool_name, result)
         if (tool_name == "consultar_saldo_livre" and "error" not in result

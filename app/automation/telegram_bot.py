@@ -156,6 +156,13 @@ def agent_turn(db: Session, user: User, text: str, message_date, stored_user_con
         # Regra: botoes so quando ESTE turno mexeu em algo que aguarda confirmacao (rascunho, acao pendente,
         # escolha). Conversa comum ("oi") nao traz botoes, mesmo havendo pendencia antiga.
         keyboard = bot_confirmations.keyboard_for_pending(db, user.id) or _choice_keyboard(db, user.id)
+    if keyboard:
+        active = bot_confirmations._active_draft(db, user.id)
+        if active and active.category_request and any(
+            str(button.get("callback_data") or "").startswith("ok:c:")
+            for row in keyboard for button in row
+        ):
+            keyboard = bot_confirmations.cancel_keyboard("d", active.id)
     return BotReply(reply, keyboard) if keyboard else reply
 
 
