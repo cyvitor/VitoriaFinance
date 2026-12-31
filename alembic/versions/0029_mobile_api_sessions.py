@@ -2,8 +2,8 @@
 from alembic import op
 import sqlalchemy as sa
 
-revision = "0028_mobile_api_sessions"
-down_revision = "0027_ai_pending_media"
+revision = "0029_mobile_api_sessions"
+down_revision = "0028_expense_category_choice"
 branch_labels = None
 depends_on = None
 

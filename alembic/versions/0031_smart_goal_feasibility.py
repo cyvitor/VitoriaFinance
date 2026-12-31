@@ -2,8 +2,8 @@
 from alembic import op
 import sqlalchemy as sa
 
-revision = "0030_smart_goal_feasibility"
-down_revision = "0029_smart_goals"
+revision = "0031_smart_goal_feasibility"
+down_revision = "0030_smart_goals"
 branch_labels = None
 depends_on = None
 
